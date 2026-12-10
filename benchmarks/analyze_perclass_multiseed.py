@@ -12,7 +12,7 @@ Writes: perclass_multiseed_<model>.csv  +  perclass_multiseed_<model>.tex
 
 Usage:
     python3 analyze_perclass_multiseed.py                   # default = 1j
-    python3 analyze_perclass_multiseed.py 1e 1i 1p          # multiple models
+    python3 analyze_perclass_multiseed.py 1e 1i 1l          # multiple models
 """
 from __future__ import annotations
 import os
@@ -30,7 +30,7 @@ RESULTS_ROOT = Path(
         Path(__file__).resolve().parents[1] / "results_mygardenbird_1_linux",
     )
 )
-SEEDS = (42, 100, 786, 7, 2024)  # extended to n=5 for the friendly-R2 E2 hardening
+SEEDS = (42, 100, 786, 7, 2020)  # 2020 is the standardized 5th seed (verified 2026-07-24)
 
 MODEL_DIR_PATTERN = {
     "1a": "1a_baseline_standardcnn_mels64_drop05_rand{seed}_warm70_mixup0.2_split80_10_10_linux",
@@ -42,8 +42,12 @@ MODEL_DIR_PATTERN = {
     "1g": "1g_dscnn_se_res_att_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
     "1i": "1i_mbv2_se_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
     "1j": "1j_mbv3_se_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
-    "1p": "1p_mbv3_se_hs_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
-    "1q": "1q_efficientnet_se_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
+    "1o": "1o_mbv3_matchbox_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
+    "1l": "1l_mbv3_se_hs_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
+    "1m": "1m_efficientnet_se_mels64_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
+    # v2.0 15-species chain (site-grouped split), distinct dir naming from
+    # the 12-class entries above -- selected via --15sp flag, not model key.
+    "1o_15sp": "1o_mbv3_matchbox_15sp_mels64_64x184_globalnorm_drop05_rand{seed}_warm70_mixup0.2_split80:10:10_linux",
 }
 
 # Row pattern from sklearn classification_report

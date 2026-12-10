@@ -151,11 +151,39 @@ DEFAULT_RANDOM_STATE = 42
 TARGET_SR = 16000
 AUDIO_LENGTH_SEC = 3
 FIXED_AUDIO_LENGTH = TARGET_SR * AUDIO_LENGTH_SEC
-HOP_LENGTH = 160  # 10ms at 16kHz = 160 samples
-N_FFT = 512
+HOP_LENGTH = 256  # 1q-64x184 front end: 16ms at 16kHz = 256 samples (was 160/10ms)
+N_FFT = 1024  # 1q-64x184 front end (was 512)
 DEFAULT_N_MELS = 64  # Can be overridden via --n_mels (64 or 80)
 FMAX = 8000
-TIME_FRAMES = 300  # Fixed: 3 seconds / 10ms = 300 frames
+FMIN = 100.0  # DrongoNet-Micro/1q's own value (2026-08-25): a 5-seed
+              # paired test on 1q-64mel showed fmin=0.0 costs a small,
+              # consistently-negative delta (-0.17pp mean, 3 losses/1
+              # tie/1 win vs fmin=100.0) -- see mynanet/develop/RUNNING_1Q.md
+              # item 12. NOT applied to 1o (its own fmin=0.0 canonical
+              # numbers are already published-track, Paper4_MynaNet_TECS).
+
+TIME_FRAMES = 184  # 1q-64x184 front end: 3s/16kHz, hop=256, n_fft=1024, center=CENTER -- 1 + floor((48000-1024)/256) = 184 (was 300/10ms)
+
+# ---- Front-end presets (added 2026-08-24) --------------------------------
+# Selected at runtime via --front_end; these module-level names are REASSIGNED
+# in main() after arg parsing. Do NOT batch-edit these constants to switch
+# front ends -- that practice caused the 2026-08-24 contamination (see
+# TABLE_3RESOLUTION_STATUS.md): it left no per-run record of which front end
+# produced a given result dir, so 64x300 runs and 64x184 runs became
+# indistinguishable by directory name and got silently mixed in one table.
+FRONT_END_PRESETS = {
+    # 1q-style: n_fft=1024, 16ms hop, 184 frames, no edge padding
+    "64x184": dict(n_fft=1024, hop_length=256, time_frames=184, center=False),
+    # MynaNet canonical original: n_fft=512, 10ms hop, 300 frames, centred
+    "64x300": dict(n_fft=512, hop_length=160, time_frames=300, center=True),
+}
+CENTER = False  # reassigned from the chosen preset; read by compute_cache_hash
+FRONT_END_NAME = "64x184"  # reassigned from --front_end in main()
+
+NORM_MODE = "global"  # reassigned from --normalization in main()
+
+                # and every librosa call site (never hardcode it again)
+
 
 # Default paths (can be overridden via config)
 DEFAULT_FLAT_DIR = "/Volumes/Evo/MYGARDENBIRD/mygardenbird16khz"
@@ -234,7 +262,8 @@ def compute_cache_hash(config_params):
         'target_sr': TARGET_SR,
         'time_frames': TIME_FRAMES,
         'audio_length': FIXED_AUDIO_LENGTH,
-        'center': True,
+        'center': CENTER,  # 1q-64x184 front end (was True)
+        'normalization': NORM_MODE,
         'window': 'hann',
         'win_length': 400,  # Include WIN_LENGTH in hash
     }
@@ -308,7 +337,7 @@ def get_config():
                         help="Path to spectrogram cache directory")
 
     # Model architecture options
-    parser.add_argument("--n_mels", type=int, default=DEFAULT_N_MELS, choices=[64, 80],
+    parser.add_argument("--n_mels", type=int, default=DEFAULT_N_MELS, choices=[16, 64, 80],
                         help="Number of mel bins (64 or 80, default: 64)")
 
     # LR schedule (from 4d)
@@ -317,10 +346,61 @@ def get_config():
                         help="Learning rate schedule strategy")
 
     # Random seed (from 4d)
+    parser.add_argument("--normalization", type=str, default="global",
+                        choices=["global", "drongonet"],
+                        help="Spectrogram normalization + axis convention. "
+                             "global (default): fixed dataset-wide percentile "
+                             "clip+rescale, mel-major axis -- this script's "
+                             "original behaviour. drongonet: per-clip [0,1] "
+                             "min-max + time-major axis, byte-identical to "
+                             "DrongoNet-Micro's own training convention "
+                             "(drongonet/develop/6b_micro_final.py) and to "
+                             "1q_mynanet16x184.py post-2026-08-19 -- use this "
+                             "for any comparison against 1q so normalization "
+                             "strategy isn't a hidden confound.")
+
+    parser.add_argument("--front_end", type=str, default="64x184",
+                        choices=["64x184", "64x300"],
+                        help="Mel front-end preset. 64x184 (default): "
+                             "n_fft=1024/hop=256/184 frames/center=False. "
+                             "64x300: n_fft=512/hop=160/300 frames/center=True "
+                             "(MynaNet canonical original). Recorded in "
+                             "training_report.txt -- do not switch front ends "
+                             "by editing constants.")
+
     parser.add_argument("--random_seed", type=int, default=DEFAULT_RANDOM_STATE,
                         help="Random seed for reproducibility (default: 42)")
 
     args = parser.parse_args()
+
+
+    # ---- Apply front-end preset (added 2026-08-24) ----------------------
+    # Reassigns the module-level front-end constants from the chosen preset.
+    # Default "64x184" reproduces prior behaviour byte-for-byte.
+    global N_FFT, HOP_LENGTH, TIME_FRAMES, CENTER
+    global FRONT_END_NAME
+    FRONT_END_NAME = args.front_end
+    _fe = FRONT_END_PRESETS[args.front_end]
+    N_FFT       = _fe["n_fft"]
+    HOP_LENGTH  = _fe["hop_length"]
+    TIME_FRAMES = _fe["time_frames"]
+    CENTER      = _fe["center"]
+    # Give each front end its own spectrogram cache. Without this, alternating
+    # front ends thrash one shared cache dir (validate_cache correctly detects
+    # the mismatch, then deletes and rebuilds -- correct but very wasteful).
+    if args.spectrogram_dir == DEFAULT_SPECTROGRAM_DIR:
+        args.spectrogram_dir = DEFAULT_SPECTROGRAM_DIR + (
+            "_hop256_f184" if args.front_end == "64x184" else "_hop160_f300")
+    if args.normalization == "drongonet":
+        args.spectrogram_dir += "_dgnorm"
+    print(f"[front_end] {args.front_end}: n_fft={N_FFT} hop={HOP_LENGTH} "
+          f"frames={TIME_FRAMES} center={CENTER}")
+    print(f"[front_end] cache: {args.spectrogram_dir}")
+
+    global NORM_MODE
+    NORM_MODE = args.normalization
+    print(f"[normalization] {args.normalization}"
+          + (" (per-clip, time-major, DrongoNet-matching)" if args.normalization == "drongonet" else " (fixed-global, mel-major)"))
 
     # Set random seed for reproducibility
     tf.random.set_seed(args.random_seed)
@@ -357,10 +437,17 @@ def get_config():
     n_classes = len([d for d in os.listdir(args.flat_dir)
                      if os.path.isdir(os.path.join(args.flat_dir, d)) and not d.startswith('.')])
 
+    # front_end and normalization MUST be in this name -- their absence
+    # let a 64x300 sweep silently overwrite the 64x184 canonical run's
+    # directory in 1a_baseline_2dcnn.py (data-loss incident, 2026-09-01).
+    norm_suffix = "dgnorm" if args.normalization == "drongonet" else "globalnorm"
     output_dir_name = (
         f"results_mygardenbird_1_{platform.system().lower()}/"
         f"1d_dscnn_res_"
+        f"{n_classes}sp_"
         f"mels{n_mels}_"
+        f"{args.front_end}_"
+        f"{norm_suffix}_"
         f"drop{int(args.dropout * 100):02d}_"
         f"rand{args.random_seed}_"
         f"warm{args.warmup_epochs}_"
@@ -386,7 +473,7 @@ def get_config():
         'dropout': args.dropout,
         'time_frames': TIME_FRAMES,
         'n_mels': n_mels,
-        'input_shape': (n_mels, TIME_FRAMES, 1),
+        'input_shape': (TIME_FRAMES, n_mels, 1) if NORM_MODE == "drongonet" else (n_mels, TIME_FRAMES, 1),
         'output_dir': output_dir_name,
         'calib_samples': args.calib_samples,
         'model_type': 'dscnn_se_res',
@@ -464,7 +551,8 @@ class TrainingLogger:
             f.write(f"  Max Frequency (FMAX):   {FMAX} Hz\n")
             f.write(f"  Time Frames:            {TIME_FRAMES} (FIXED)\n")
             f.write(f"  Spectrogram Shape:      {config['n_mels']}x{TIME_FRAMES}\n")
-            f.write(f"  Center Padding:         Enabled (librosa center=True)\n")
+            f.write(f"  Front End Preset:       {FRONT_END_NAME}\n")
+            f.write(f"  Center Padding:         librosa center={CENTER}\n")
 
             f.write("\nModel Architecture:\n")
             f.write(f"  Model Type:             DS-CNN + SE + Residual (Model 1d)\n")
@@ -845,7 +933,7 @@ def compute_global_stats(data_dir, n_mels, allowed_files=None):
                 mel = librosa.feature.melspectrogram(
                     y=audio, sr=TARGET_SR, n_fft=N_FFT,
                     win_length=400, hop_length=HOP_LENGTH,
-                    n_mels=n_mels, fmax=FMAX, center=True,
+                    n_mels=n_mels, fmin=FMIN, fmax=FMAX, center=CENTER,
                     power=2.0, window='hann'
                 )
                 mel_db = librosa.power_to_db(mel, ref=np.max)
@@ -879,7 +967,7 @@ def compute_spec(audio, sr, gmin, gmax, n_mels=None):
     mel = librosa.feature.melspectrogram(
         y=audio, sr=sr, n_fft=N_FFT,
         win_length=WIN_LENGTH, hop_length=HOP_LENGTH,
-        n_mels=n_mels, fmax=FMAX, center=True,
+        n_mels=n_mels, fmin=FMIN, fmax=FMAX, center=CENTER,
         power=2.0, window='hann'
     )
 
@@ -890,8 +978,19 @@ def compute_spec(audio, sr, gmin, gmax, n_mels=None):
         mel = np.pad(mel, ((0, 0), (0, TIME_FRAMES - mel.shape[1])))
 
     mel_db = librosa.power_to_db(mel, ref=np.max)
-    mel_db = np.clip(mel_db, gmin, gmax)
-    mel_norm = (mel_db - gmin) / (gmax - gmin + 1e-8)
+    if NORM_MODE == "drongonet":
+        # Verbatim port of drongonet/develop/6b_micro_final.py's
+        # compute_mel_spectrogram(): transpose to time-major, then
+        # per-clip [0,1] min-max (NOT the fixed gmin/gmax below).
+        mel_db = mel_db.T  # (freq, time) -> (time, freq)
+        mel_min, mel_max = mel_db.min(), mel_db.max()
+        if mel_max - mel_min > 1e-6:
+            mel_norm = (mel_db - mel_min) / (mel_max - mel_min)
+        else:
+            mel_norm = np.zeros_like(mel_db)
+    else:
+        mel_db = np.clip(mel_db, gmin, gmax)
+        mel_norm = (mel_db - gmin) / (gmax - gmin + 1e-8)
     return mel_norm[..., np.newaxis].astype(np.float32)
 
 
@@ -912,21 +1011,36 @@ def augment_baseline(audio, sr, time_shift_ms=100, pitch_steps=2):
 
 
 def augment_specaugment(spec):
-    """SpecAugment: frequency and time masking on spectrogram"""
+    """SpecAugment: frequency and time masking on spectrogram.
+
+    Axis order depends on NORM_MODE: mel-major (global, default) has
+    axis 0=freq/axis 1=time; drongonet mode is time-major (axis
+    0=time/axis 1=freq) -- same distinction 1q_mynanet16x184.py's own
+    augment_specaugment() documents fixing for itself, 2026-08-19.
+    """
     spec_aug = spec.copy()
-    freq_bins, time_bins, _ = spec_aug.shape
+    if NORM_MODE == "drongonet":
+        time_bins, freq_bins, _ = spec_aug.shape
+    else:
+        freq_bins, time_bins, _ = spec_aug.shape
 
     # Apply frequency masks
     for _ in range(SPECAUGMENT_NUM_MASKS):
         f_mask = np.random.randint(0, SPECAUGMENT_FREQ_MASK)
         f0 = np.random.randint(0, freq_bins - f_mask) if f_mask < freq_bins else 0
-        spec_aug[f0:f0 + f_mask, :, 0] = 0
+        if NORM_MODE == "drongonet":
+            spec_aug[:, f0:f0 + f_mask, 0] = 0
+        else:
+            spec_aug[f0:f0 + f_mask, :, 0] = 0
 
     # Apply time masks
     for _ in range(SPECAUGMENT_NUM_MASKS):
         t_mask = np.random.randint(0, SPECAUGMENT_TIME_MASK)
         t0 = np.random.randint(0, time_bins - t_mask) if t_mask < time_bins else 0
-        spec_aug[:, t0:t0 + t_mask, 0] = 0
+        if NORM_MODE == "drongonet":
+            spec_aug[t0:t0 + t_mask, :, 0] = 0
+        else:
+            spec_aug[:, t0:t0 + t_mask, 0] = 0
 
     return spec_aug
 
@@ -1694,8 +1808,12 @@ def main():
     print("\nComputing global normalization stats...")
     splits = parse_splits_csv(config['splits_csv'])
     train_files = {fn for fn, split in splits.items() if split == 'train'}
-    global_min, global_max = compute_global_stats(
-        config['flat_dir'], config['n_mels'], allowed_files=train_files)
+    if NORM_MODE == "drongonet":
+        print("[normalization] drongonet mode -- skipping global-stats pass (unused)")
+        global_min, global_max = 0.0, 1.0  # unused by compute_spec in this mode
+    else:
+        global_min, global_max = compute_global_stats(
+            config['flat_dir'], config['n_mels'], allowed_files=train_files)
 
     # Load data from CSV splits
     print(f"\nLoading dataset from CSV splits...")

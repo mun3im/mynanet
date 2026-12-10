@@ -4,3 +4,5 @@ CLAUDE.md
 *.keras
 *.h5
 results_mygardenbird_1_linux/
+.DS_Store
+__pycache__/

@@ -147,11 +147,11 @@ DEFAULT_RANDOM_STATE = 42
 TARGET_SR = 16000
 AUDIO_LENGTH_SEC = 3
 FIXED_AUDIO_LENGTH = TARGET_SR * AUDIO_LENGTH_SEC
-HOP_LENGTH = 160
-N_FFT = 512
+HOP_LENGTH = 256  # 1q-64x184 front end: 16ms at 16kHz = 256 samples (was 160/10ms)
+N_FFT = 1024  # 1q-64x184 front end (was 512)
 DEFAULT_N_MELS = 64
 FMAX = 8000
-TIME_FRAMES = 300
+TIME_FRAMES = 184  # 1q-64x184 front end: 3s/16kHz, hop=256, n_fft=1024, center=False -- 1 + floor((48000-1024)/256) = 184 (was 300/10ms)
 
 DEFAULT_FLAT_DIR = "/Volumes/Evo/MYGARDENBIRD/mygardenbird16khz"
 DEFAULT_SPECTROGRAM_DIR = "/Volumes/Evo/MYGARDENBIRD/precompute/spectrograms_16k_mels64"
@@ -188,7 +188,7 @@ def compute_cache_hash(config_params):
         'target_sr': TARGET_SR,
         'time_frames': TIME_FRAMES,
         'audio_length': FIXED_AUDIO_LENGTH,
-        'center': True,
+        'center': False,  # 1q-64x184 front end (was True)
         'window': 'hann',
         'win_length': 400,
     }
@@ -218,7 +218,7 @@ def get_config():
     parser.add_argument("--splits_csv", type=str, required=True)
     parser.add_argument("--flat_dir", type=str, default=DEFAULT_FLAT_DIR)
     parser.add_argument("--spectrogram_dir", type=str, default=DEFAULT_SPECTROGRAM_DIR)
-    parser.add_argument("--n_mels", type=int, default=DEFAULT_N_MELS, choices=[48, 64, 80, 96])
+    parser.add_argument("--n_mels", type=int, default=DEFAULT_N_MELS, choices=[16, 48, 64, 80, 96])
 
     # WrenNet-specific parameters
     parser.add_argument("--breakpoint_init", type=float, default=0.5,
@@ -267,6 +267,7 @@ def get_config():
     output_dir_name = (
         f"results_mygardenbird_1_{platform.system().lower()}/"
         f"1n_wrennet_adaptivefreq_"
+        f"{n_classes}sp_"
         f"mels{n_mels}_"
         f"drop{int(args.dropout * 100):02d}_"
         f"rand{args.random_seed}_"
@@ -291,7 +292,7 @@ def get_config():
         'dropout': args.dropout,
         'time_frames': TIME_FRAMES,
         'n_mels': n_mels,
-        'input_shape': (TIME_FRAMES, N_FFT // 2 + 1, 1),  # Raw FFT bins (257 → warped to 64)
+        'input_shape': (TIME_FRAMES, N_FFT // 2 + 1, 1),  # Raw FFT bins (N_FFT//2+1 = 513 → warped to 64)
         'output_dir': output_dir_name,
         'calib_samples': args.calib_samples,
         'model_type': 'wrennet_adaptivefreq',
@@ -344,7 +345,7 @@ def compute_global_stats(data_dir, n_mels, allowed_files=None):
                 mel = librosa.feature.melspectrogram(
                     y=audio, sr=TARGET_SR, n_fft=N_FFT,
                     win_length=400, hop_length=HOP_LENGTH,
-                    n_mels=n_mels, fmax=FMAX, center=True,
+                    n_mels=n_mels, fmax=FMAX, center=False,
                     power=2.0, window='hann'
                 )
                 mel_db = librosa.power_to_db(mel, ref=np.max)
@@ -365,7 +366,7 @@ def compute_global_stats(data_dir, n_mels, allowed_files=None):
 
 def compute_fft(audio, sr):
     """Compute power spectrogram (magnitude-squared FFT)."""
-    D = librosa.stft(audio, n_fft=N_FFT, hop_length=HOP_LENGTH, window='hann', win_length=400, center=True)
+    D = librosa.stft(audio, n_fft=N_FFT, hop_length=HOP_LENGTH, window='hann', win_length=400, center=False)
     S = np.abs(D) ** 2
 
     # Ensure exact TIME_FRAMES
@@ -454,16 +455,31 @@ class LearnableFrequencyWarp(layers.Layer):
     """
     WrenNet's parametric frequency warping using sigmoid-weighted mapping.
 
-    Converts raw FFT bins (257) to learnable warped frequency space.
-    Uses learnable breakpoint (b) and transition width (w) to create smooth
+    Converts raw FFT bins to learnable warped frequency space. Uses
+    learnable breakpoint (b) and transition width (w) to create smooth
     sigmoid-weighted blend between linear and log frequency mappings.
 
     Based on Ciapponi et al., ICASSP 2026, Eq. 1-4.
+
+    n_fft_bins is now a required constructor arg (2026-08-20), not a
+    hardcoded literal -- it used to be `self.n_fft_bins = 257  # for
+    512-point FFT`, a real bug: with the front end swapped to
+    N_FFT=1024 (513 bins) and this left unfixed, sample_idx would only
+    ever range 0-256 of the actual 513-bin axis (tf.clip_by_value's own
+    upper bound), silently discarding the upper half of the spectrum on
+    every call -- no crash, no shape error, just quietly wrong (the same
+    class of bug flagged for CMSIS-DSP's in-place RFFT elsewhere in this
+    project's history). Caught before training, not after.
     """
-    def __init__(self, output_bins=64, **kwargs):
+    def __init__(self, output_bins=64, n_fft_bins=None, **kwargs):
         super().__init__(**kwargs)
         self.output_bins = output_bins
-        self.n_fft_bins = 257  # N_FFT // 2 + 1 for 512-point FFT
+        if n_fft_bins is None:
+            raise ValueError(
+                "n_fft_bins is required -- pass N_FFT // 2 + 1 explicitly "
+                "at the call site, do not let this default silently."
+            )
+        self.n_fft_bins = n_fft_bins
 
     def build(self, input_shape):
         # Learnable breakpoint (b) and transition width (w)
@@ -508,7 +524,7 @@ class LearnableFrequencyWarp(layers.Layer):
         # Simplified: use nearest neighbor to 64 output bins
         # In practice, use linear interpolation or differentiable pooling
 
-        # Resample input from 257 bins to 64 output bins via learned warping
+        # Resample input from n_fft_bins bins to 64 output bins via learned warping
         output_list = []
         for out_idx in range(self.output_bins):
             # Map output bin index to warped position
@@ -529,8 +545,8 @@ def create_wrennet(num_classes, input_shape, dropout=0.2,
     WrenNet-inspired model: learnable frequency warping + 1j base + 1o epilogue.
 
     Architecture:
-      Input: (time, 257, 1) power spectrogram from raw FFT
-      LearnableFrequencyWarp: 257 → 64 bins (learnable sigmoid-weighted mapping)
+      Input: (time, N_FFT//2+1, 1) = (184, 513, 1) power spectrogram from raw FFT
+      LearnableFrequencyWarp: n_fft_bins → 64 bins (learnable sigmoid-weighted mapping)
 
       Blocks 1-4: identical to 1j (InvRes+SE)
 
@@ -540,7 +556,8 @@ def create_wrennet(num_classes, input_shape, dropout=0.2,
     inputs = layers.Input(shape=input_shape, name='input_raw_fft')
 
     # WrenNet's learnable frequency warping
-    x = LearnableFrequencyWarp(output_bins=64, name='freq_warp')(inputs)
+    x = LearnableFrequencyWarp(output_bins=64, n_fft_bins=N_FFT // 2 + 1,
+                               name='freq_warp')(inputs)
 
     # Reshape to spatial for conv blocks
     x = layers.Reshape((input_shape[0], 64, 1), name='reshape_to_spatial')(x)

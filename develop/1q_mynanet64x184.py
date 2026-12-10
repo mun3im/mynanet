@@ -1,27 +1,82 @@
 #!/usr/bin/env python3
 """
-Model 3a - Transformer Encoder for Seabird Classification
-Fixed spectrogram shape: 64x300 (10ms per frame)
-Data Split: Fixed 75:10:15 (train/val/test) from dataset directories
+MBV3-Matchbox, 64x184 front-end - Model 1q (64-mel fork)
+Standalone fork of 1q_mynanet16x184.py, hardcoded to the 64-mel/184-frame
+front end instead of that script's default 16-mel/184-frame one. Forked
+into its own file (rather than left as that script's --n_mels 64 flag)
+to match this directory's one-file-per-config convention (1a...1q) and to
+give this config its own default cache dir / output-dir tag so runs never
+collide with the 16-mel side. Architecture (backbone + FCN epilogue) is
+UNCHANGED from 1o/1q -- this is a front-end choice, not a new model family.
+Everything below this point in the file is 1q_mynanet16x184.py verbatim
+except the constants/paths/naming called out here and at each edit site.
 
-Architecture: Pure Transformer Encoder (SOTA Sequence Model Baseline)
-- Multi-head self-attention (4-8 heads)
-- Positional encoding (learnable embeddings)
-- Feed-forward networks with LayerNorm
-- Global average pooling for classification
-- Purpose: SOTA baseline to compare against TCN temporal modeling
+Why 64-mel at the SAME 16ms hop / 184 frames (2026-08-19 ablation, see
+1q_mynanet16x184.py's own docstring items 8-9 / RUNNING_1Q.md): this was
+originally a same-hop mel-resolution ablation against that script's 16-mel
+config and against MynaNet 1o's own native 64x300 -- it won on every paired
+seed against both (94.76% mean). Promoted 2026-08-20 to a real parallel
+deployment target rather than staying a one-off ablation run. Unlike the
+16-mel config, it does NOT share DrongoNet-Micro's firmware tensor -- once
+the bin count differs from DrongoNet-Micro's own 16-mel filterbank, byte-
+identity is impossible regardless of axis order, so this needs its own
+independent FFT/mel pass at inference time and its own arena (likely
+SDRAM-backed, ~4x the 16-mel config's input tensor). Only 16 and 64 are
+validated at this hop -- unlike 1o's 48/64/80/96 sweep, this is not a
+tunable resolution knob beyond those two.
 
-Features (inherited from 4a/7d pipeline):
-- SpecAugment, Mixup augmentation
-- Fixed per-class split (no leakage)
-- Smart cache management
-- Configurable LR schedule
-- Post-training INT8 quantization
+Front-end (relative to 1o's native 64-mel/10ms-hop front end -- see that
+script's own docstring; only the hop/frame-count/fmin change here, n_mels
+is unchanged from 1o):
+  n_fft:        512  -> 1024
+  hop_length:   160  -> 256   (10ms -> 16ms; the actual resolution cut)
+  n_mels:       64   (unchanged from 1o)
+  fmin:         0    -> 100.0 (1o's compute_spec omits fmin; DrongoNet
+                                sets 100.0 -- standardized onto the whole
+                                1q family 2026-08-25, RUNNING_1Q.md item 12)
+  time_frames:  300  -> 184   (3s window unchanged; coarser hop -> fewer
+                                frames covering the same duration)
+
+Normalization + axis order: per-clip [0,1] min-max (over power_to_db
+(ref=max)) and time-major (time, n_mels, 1) layout -- a verbatim port of
+tailornet.py's compute_mel_spectrogram, same convention as the 16-mel 1q
+script, for consistency across the whole 1q family (this config does NOT
+zero-copy-reuse DrongoNet-Micro's tensor the way 16-mel does, but keeping
+the same normalization/layout avoids a second, uncontrolled convention).
+The epilogue DepthwiseConv2D kernel is (17,1) to match (see
+create_mbv3_matchbox()); compute_global_stats() and PERCENTILE_LOW/HIGH
+are left defined but unused, same as in the 16-mel script.
+
+"1p" was already taken in this directory (WrenNet-AdaptiveFreq, learnable
+frequency warping -- see README_VARIANTS_1P_1J_1O.md -- unrelated research
+direction, do not confuse the two). This variant is "1q" (64-mel fork).
+
+Model Architecture (unchanged from 1o/1q):
+  Conv2D(32, 3×3) + BN + ReLU6                          # Stem       (= 1j)
+  InvRes-SE(t=1, 32→16,  dw=3×3) + MaxPool2D            # Block 1    (= 1j)
+  InvRes-SE(t=6, 16→24,  dw=3×3) + MaxPool2D            # Block 2    (= 1j)
+  InvRes-SE(t=6, 24→48,  dw=5×5) + MaxPool2D            # Block 3    (= 1j)
+  InvRes-SE(t=6, 48→64,  dw=5×5) + MaxPool2D            # Block 4    ← 96→64
+  DWConv(17×1, time-only) + BN + ReLU6                # Matchbox 'Conv2'
+  Conv2D(128, 1×1) + BN + ReLU6                         # Matchbox 'Conv3'
+  GlobalAveragePooling2D + Dropout
+  Dense(n_classes, softmax)                             # Matchbox 'Conv4'
+
+~120K params (same backbone as 1o/1q -- this script only fixes the input
+tensor's mel resolution, not the network). Activation tensors are smaller
+than 1o's 64x300 (184 vs 300 frames) but larger than the 16-mel 1q config,
+so arena size should land between the two -- likely SDRAM-backed given the
+64-mel front end's own independent FFT/mel pass. Expect this to be
+re-measured on real hardware once deployed, not assumed from this estimate.
+All ops H7-safe: Conv2D, DepthwiseConv2D, BN, ReLU6, Add, Mul — no BATCH_MATMUL.
+Target: beat the 16-mel 1q config's accuracy (94.76% mean/5-seed at this
+same hop/frame count, vs the 16-mel config's 93.36%) while staying
+MCU-deployable (Portenta H7), even if SDRAM-backed rather than SRAM-only.
 """
 
 print("\n\n\n")
 for _ in range(3):
-    print(" ❤️ " * 30)
+    print(" 🔶 " * 30)
 
 import os
 import sys
@@ -133,20 +188,33 @@ script_start = time.time()
 # CONSTANTS
 # --------------------------------------------------------------
 # Default random seed - can be overridden via --random_seed argument
-DEFAULT_RANDOM_STATE = 786
+DEFAULT_RANDOM_STATE = 42
 
 TARGET_SR = 16000
 AUDIO_LENGTH_SEC = 3
 FIXED_AUDIO_LENGTH = TARGET_SR * AUDIO_LENGTH_SEC
-HOP_LENGTH = 160  # 10ms at 16kHz = 160 samples
-N_FFT = 512
-N_MELS = 64
+# 1q 64-mel fork: same 16ms hop / 184 frames as 1q_mynanet16x184.py, but
+# keeps 1o's native 64 mel bins instead of dropping to DrongoNet-Micro's
+# 16-mel filterbank -- so this does NOT zero-copy-reuse DrongoNet-Micro's
+# tensor. See this file's module docstring for the full rationale.
+HOP_LENGTH = 256  # 16ms at 16kHz = 256 samples (was 160/10ms in 1o)
+N_FFT = 1024      # was 512 in 1o
+DEFAULT_N_MELS = 64  # unchanged from 1o; this fork is 64-mel only, see --n_mels below
+FMIN = 100.0      # standardized onto the whole 1q family, see module docstring
 FMAX = 8000
-TIME_FRAMES = 300  # Fixed: 3 seconds / 10ms = 300 frames
+TIME_FRAMES = 184  # was 300 in 1o. center=False (fixed 2026-08-18, see
+                    # compute_spec()'s docstring) gives exactly 184 raw
+                    # frames for a 3s/16kHz clip at this hop -- no
+                    # cropping needed, matching tailornet.py's own
+                    # TIME_FRAMES arithmetic and DrongoNet's
+                    # MEL_TIME_FRAMES exactly (drongonet_mel_tables.h)
 
 # Default paths (can be overridden via config)
-DEFAULT_DATASET_DIR = "/Volumes/Evo/seabird16k"
-DEFAULT_SPECTROGRAM_DIR = "/Volumes/Evo/precompute/seabird_spectrograms_16k_fixed"
+DEFAULT_FLAT_DIR = "/Volumes/Evo/MYGARDENBIRD/mygardenbird16khz"
+# Separate cache dir from both 1o's native mels64/10ms-hop cache AND the
+# 16-mel 1q script's cache -- different n_fft/hop/n_mels combination means
+# a completely different cached array, must not collide with either.
+DEFAULT_SPECTROGRAM_DIR = "/Volumes/Evo/MYGARDENBIRD/precompute/spectrograms_16k_mels64_hop256"
 
 # SpecAugment settings
 SPECAUGMENT_FREQ_MASK = 8
@@ -182,15 +250,30 @@ def format_time(seconds):
 
 
 # --------------------------------------------------------------
-# OPTIMIZER – LEGACY ON APPLE SILICON
+# OPTIMIZER – LEGACY ON APPLE SILICON, ADAMW ON LINUX
 # --------------------------------------------------------------
-if platform.system() == "Darwin" and platform.processor() == "arm":
+system = platform.system()
+processor = platform.processor()
+
+if system == "Darwin" and processor == "arm":
     from tf_keras.optimizers.legacy import Adam as LegacyAdam
     Adam = LegacyAdam
+    OPTIMIZER_NAME = "Legacy Adam"
     print("Using LEGACY Adam (fast on M1/M2/M4)")
+elif system == "Linux":
+    try:
+        from tf_keras.optimizers import AdamW
+        Adam = AdamW
+        OPTIMIZER_NAME = "AdamW"
+        print("Using AdamW optimizer (Linux - optimal for weight decay)")
+    except ImportError:
+        from tf_keras.optimizers import Adam
+        OPTIMIZER_NAME = "Adam"
+        print("Using standard Adam (AdamW not available)")
 else:
     from tf_keras.optimizers import Adam
-    print("Using standard Adam")
+    OPTIMIZER_NAME = "Adam"
+    print(f"Using standard Adam ({system})")
 
 
 # --------------------------------------------------------------
@@ -201,14 +284,20 @@ def compute_cache_hash(config_params):
     cache_key = {
         'n_fft': N_FFT,
         'hop_length': HOP_LENGTH,
-        'n_mels': N_MELS,
+        'n_mels': DEFAULT_N_MELS,
+        'fmin': FMIN,
         'fmax': FMAX,
         'target_sr': TARGET_SR,
         'time_frames': TIME_FRAMES,
         'audio_length': FIXED_AUDIO_LENGTH,
         'center': True,
         'window': 'hann',
-        'win_length': 400,  # Include WIN_LENGTH in hash
+        # win_length is fixed at 400 in this 64-mel fork (matches the rest
+        # of the MynaNet family's 64-mel convention -- see compute_spec()'s
+        # own docstring). This dict is dead code (validate_cache()/
+        # save_cache_version() are never called -- confirmed, not assumed),
+        # so left as a placeholder rather than removing it.
+        'win_length': 400,
     }
     hash_str = json.dumps(cache_key, sort_keys=True)
     return hashlib.md5(hash_str.encode()).hexdigest()[:8]
@@ -248,11 +337,8 @@ def get_config():
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--warmup_lr", type=float, default=1e-3)
     parser.add_argument("--finetune_lr", type=float, default=1e-5)
-    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--dropout", type=float, default=0.05)
     parser.add_argument("--calib_samples", type=int, default=200)
-    parser.add_argument("--num_heads", type=int, default=4, help="Number of attention heads (4, 8)")
-    parser.add_argument("--num_blocks", type=int, default=4, help="Number of Transformer blocks (2, 4, 6)")
-    parser.add_argument("--ff_dim", type=int, default=256, help="Feed-forward dimension (128, 256, 512)")
 
     # Augmentation flags (from 7c)
     parser.add_argument("--augment", action='store_true',
@@ -274,11 +360,40 @@ def get_config():
     parser.add_argument("--gpu_memory_limit", type=int, default=None,
                         help="GPU memory limit in MB (e.g., 8192 for 8GB)")
 
-    # Configurable paths (from 4d)
-    parser.add_argument("--dataset_dir", type=str, default=DEFAULT_DATASET_DIR,
-                        help="Path to dataset directory")
+    # Configurable paths
+    parser.add_argument("--splits_csv", type=str, required=True,
+                        help="Path to splits CSV from seabird_splitter_mip.py")
+    parser.add_argument("--flat_dir", type=str, default=DEFAULT_FLAT_DIR,
+                        help="Path to flat dataset directory")
     parser.add_argument("--spectrogram_dir", type=str, default=DEFAULT_SPECTROGRAM_DIR,
                         help="Path to spectrogram cache directory")
+
+    # Model architecture options
+    # This fork is hardcoded to 64-mel only (see module docstring) -- the
+    # sibling script 1q_mynanet16x184.py covers the 16-mel/DrongoNet-
+    # zero-copy config; choices intentionally NOT [16, 64] here, unlike
+    # that script, to keep this file a clean single-config fork.
+    #   64 -- was a same-hop mel-resolution ablation (2026-08-19) against
+    #         the 16-mel config and against MynaNet 1o's own native
+    #         64x300; won on every paired seed against both (94.76% mean,
+    #         see RUNNING_1Q.md items 8-9 for the full comparison).
+    #         Promoted to a real parallel deployment target 2026-08-20 --
+    #         needs its OWN independent FFT/mel pass at inference time
+    #         (can no longer share DrongoNet-Micro's 16-mel tensor, byte-
+    #         identity is impossible regardless of axis order once the
+    #         bin count differs), its own arena (likely SDRAM-backed --
+    #         4x the 16-mel config's input tensor -- see
+    #         ARGUS_ArchA_MynaNet1q64's own characterization), but is not
+    #         a tunable resolution knob beyond 16/64 -- unlike 1o's
+    #         48/64/80/96 sweep, only these two are validated at this hop.
+    parser.add_argument("--n_mels", type=int, default=DEFAULT_N_MELS, choices=[64],
+                        help="Number of mel bins (fixed at 64 in this fork; see 1q_mynanet16x184.py for the 16-mel config)")
+
+    # MatchboxNet-style C-scaling knobs (their Table 5 scales channels the same way)
+    parser.add_argument("--block4_filters", type=int, default=64,
+                        help="Block 4 output channels (1j uses 96; default 64)")
+    parser.add_argument("--epilogue_filters", type=int, default=128,
+                        help="Epilogue 1x1 conv channels, MatchboxNet Conv3 analog (default: 128)")
 
     # LR schedule (from 4d)
     parser.add_argument("--lr_schedule", type=str, default="cosine",
@@ -287,13 +402,15 @@ def get_config():
 
     # Random seed (from 4d)
     parser.add_argument("--random_seed", type=int, default=DEFAULT_RANDOM_STATE,
-                        help="Random seed for reproducibility (default: 786)")
+                        help="Random seed for reproducibility (default: 42)")
 
     args = parser.parse_args()
 
     # Set random seed for reproducibility
     tf.random.set_seed(args.random_seed)
     np.random.seed(args.random_seed)
+
+    n_mels = args.n_mels
 
     # Determine augmentation mode and folder name suffix
     aug_suffix = ""
@@ -309,19 +426,53 @@ def get_config():
         augmentation_mode = "baseline"
         aug_suffix = "baseline"
 
+    # Parse split ratio from CSV header for output dir naming
+    split_suffix = ""
+    try:
+        with open(args.splits_csv, 'r') as f:
+            header = f.readline().strip()
+        if header.startswith('# split_ratio='):
+            ratio_str = header.split('split_ratio=')[1].split()[0]
+            split_suffix = f"split{ratio_str}"
+        elif header.startswith('# loso'):
+            # LOSO fold CSV, e.g. "# loso k=5 fold=0 seed=42"
+            toks = dict(t.split('=') for t in header.replace('#', '').split() if '=' in t)
+            split_suffix = f"loso_k{toks.get('k', '?')}_fold{toks.get('fold', '?')}"
+    except Exception:
+        split_suffix = "splitcsv"
+
+    # Count classes from flat dir for results folder naming
+    n_classes = len([d for d in os.listdir(args.flat_dir)
+                     if os.path.isdir(os.path.join(args.flat_dir, d)) and not d.startswith('.')])
+
+    # Encode non-default C-scaling in the folder name so scaled runs don't collide
+    scale_suffix = ""
+    if args.block4_filters != 64 or args.epilogue_filters != 128:
+        scale_suffix = f"b4{args.block4_filters}_ep{args.epilogue_filters}_"
+
     output_dir_name = (
-        f"results/3a_transformer_64x300_ptq_"
-        f"heads{args.num_heads}_"
-        f"blocks{args.num_blocks}_"
+        f"results_mygardenbird_1q_{platform.system().lower()}/"
+        f"1q_mynanet64x184_"
+        f"{n_classes}sp_"
+        f"{scale_suffix}"
+        f"mels{n_mels}_"
         f"drop{int(args.dropout * 100):02d}_"
         f"rand{args.random_seed}_"
         f"warm{args.warmup_epochs}_"
         f"{aug_suffix}_"
+        f"{split_suffix}_"
         f"{platform.system().lower()}"
     )
 
-    # Clean up double underscores if aug_suffix is empty
+    # Clean up double underscores
     output_dir_name = output_dir_name.replace("__", "_").rstrip("_")
+
+    # n_mels is fixed at 64 for this fork (see --n_mels above), so unlike
+    # 1o there is nothing to rewrite here -- DEFAULT_SPECTROGRAM_DIR already
+    # encodes both n_mels AND hop_length in its name (mels64_hop256), which
+    # matters here since 1o's n_mels-only naming would collide with this
+    # fork's different hop_length at the same mel count.
+    spec_dir = args.spectrogram_dir
 
     config = {
         'warmup_epochs': args.warmup_epochs,
@@ -331,22 +482,24 @@ def get_config():
         'finetune_lr': args.finetune_lr,
         'dropout': args.dropout,
         'time_frames': TIME_FRAMES,
-        'input_shape': (N_MELS, TIME_FRAMES, 1),
+        'n_mels': n_mels,
+        'input_shape': (TIME_FRAMES, n_mels, 1),
         'output_dir': output_dir_name,
         'calib_samples': args.calib_samples,
-        'num_heads': args.num_heads,
-        'num_blocks': args.num_blocks,
-        'ff_dim': args.ff_dim,
+        'model_type': 'mbv3_matchbox',
+        'block4_filters': args.block4_filters,
+        'epilogue_filters': args.epilogue_filters,
         'augmentation_mode': augmentation_mode,
         'mixup_alpha': args.mixup,
         'time_shift_ms': args.time_shift_ms,
         'pitch_shift_steps': args.pitch_shift_steps,
         'force_cpu': args.force_cpu,
         'gpu_memory_limit': args.gpu_memory_limit,
-        'dataset_dir': args.dataset_dir,
-        'spectrogram_dir': args.spectrogram_dir,
+        'spectrogram_dir': spec_dir,
         'lr_schedule': args.lr_schedule,
         'random_seed': args.random_seed,
+        'splits_csv': args.splits_csv,
+        'flat_dir': args.flat_dir,
     }
     os.makedirs(config['output_dir'], exist_ok=True)
     return config
@@ -367,7 +520,7 @@ class TrainingLogger:
         # Initialize log file
         with open(self.log_path, 'w') as f:
             f.write("=" * 80 + "\n")
-            f.write("SEABIRD TRANSFORMER ENCODER TRAINING REPORT (Model 3a)\n")
+            f.write("MODEL 1O: MBV3-MATCHBOX (1j shrunk with MatchboxNet epilogue, narrow block 4)\n")
             f.write("=" * 80 + "\n")
             f.write(f"Training started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Platform: {platform.system()} {platform.machine()}\n")
@@ -406,25 +559,24 @@ class TrainingLogger:
             f.write(f"  FFT Window:             Hann (YAMNet standard, reduces spectral leakage)\n")
             f.write(f"  Window Length:          400 samples (25ms at 16kHz)\n")
             f.write(f"  Hop Length:             {HOP_LENGTH} samples (10.0 ms)\n")
-            f.write(f"  Mel Bins (N_MELS):      {N_MELS}\n")
+            f.write(f"  Mel Bins (N_MELS):      {config['n_mels']}\n")
             f.write(f"  Max Frequency (FMAX):   {FMAX} Hz\n")
             f.write(f"  Time Frames:            {TIME_FRAMES} (FIXED)\n")
-            f.write(f"  Spectrogram Shape:      {N_MELS}x{TIME_FRAMES}\n")
-            f.write(f"  Center Padding:         Enabled (librosa center=True)\n")
+            f.write(f"  Spectrogram Shape:      {config['n_mels']}x{TIME_FRAMES}\n")
+            f.write(f"  Center Padding:         Disabled (librosa center=False, matches DrongoNet-Micro/TailorNet)\n")
 
             f.write("\nModel Architecture:\n")
-            f.write(f"  Model Type:             Transformer Encoder (SOTA Sequence Model)\n")
-            f.write(f"  Number of Heads:        {config['num_heads']}\n")
-            f.write(f"  Number of Blocks:       {config['num_blocks']}\n")
-            f.write(f"  Feed-Forward Dim:       {config['ff_dim']}\n")
+            f.write(f"  Model Type:             MBV3-Matchbox, 64x184 front-end (Model 1q 64-mel fork = 1o w/ 16ms-hop mel)\n")
+            f.write(f"  Architecture:           Stem32→InvRes16→24→48→{config['block4_filters']} + Matchbox epilogue\n")
             f.write(f"  Dropout Rate:           {config['dropout']}\n")
             f.write(f"  Input Shape:            {config['input_shape']}\n")
-            f.write(f"  Sequence Length:        300 time steps\n")
-            f.write(f"  Embedding Dim:          64 (n_mels)\n")
-            f.write(f"  Positional Encoding:    Learnable\n")
-            f.write(f"  Attention Mechanism:    Multi-head self-attention\n")
-            f.write(f"  Layer Normalization:    Yes (pre-norm)\n")
-            f.write(f"  Residual Connections:   Yes\n")
+            f.write(f"  Conv Blocks:            4 InvRes-SE blocks + 1 stem conv\n")
+            f.write(f"  Block 4 Channels:       {config['block4_filters']} (1j: 96)\n")
+            f.write(f"  Epilogue:               DW(1×17 time-only) + Conv1×1({config['epilogue_filters']}) — MatchboxNet Conv2/Conv3\n")
+            f.write(f"  Pooling:                MaxPool2D (2×2) after each InvRes block\n")
+            f.write(f"  Activation:             ReLU6 (quantization-friendly)\n")
+            f.write(f"  Global Pooling:         GlobalAveragePooling2D\n")
+            f.write(f"  Head:                   GAP → softmax (no Dense bottleneck, MatchboxNet FCN head)\n")
 
             f.write("\nTraining Configuration:\n")
             f.write(f"  Random Seed:            {config['random_seed']}\n")
@@ -435,7 +587,7 @@ class TrainingLogger:
             f.write(f"  Warmup Learning Rate:   {config['warmup_lr']}\n")
             f.write(f"  Fine-tune Learning Rate:{config['finetune_lr']}\n")
             f.write(f"  LR Schedule:            {config['lr_schedule']}\n")
-            f.write(f"  Optimizer:              Adam (Legacy on Apple Silicon)\n")
+            f.write(f"  Optimizer:              {OPTIMIZER_NAME}\n")
             f.write(f"  Loss Function:          Sparse Categorical Crossentropy\n")
 
             f.write("\nData Augmentation:\n")
@@ -470,7 +622,8 @@ class TrainingLogger:
             f.write(f"  Memory Target:          <512 KB (50% of 1MB)\n")
 
             f.write("\nData Paths:\n")
-            f.write(f"  Dataset:                {config['dataset_dir']}\n")
+            f.write(f"  Flat Directory:         {config['flat_dir']}\n")
+            f.write(f"  Splits CSV:             {config['splits_csv']}\n")
             f.write(f"  Spectrogram Cache:      {config['spectrogram_dir']}\n")
             f.write(f"  Output Directory:       {config['output_dir']}\n")
 
@@ -496,11 +649,22 @@ class TrainingLogger:
     def log_model_info(self, model):
         """Log model architecture summary."""
         self.log_section("MODEL ARCHITECTURE")
+
+        import io
+        stream = io.StringIO()
+        model.summary(print_fn=lambda x: stream.write(x + '\n'))
+        summary_str = stream.getvalue()
+
+        # Save model summary to separate file
+        summary_path = os.path.join(self.output_dir, 'model_summary.txt')
+        with open(summary_path, 'w') as f:
+            f.write("=" * 80 + "\n")
+            f.write("MODEL ARCHITECTURE SUMMARY\n")
+            f.write("=" * 80 + "\n\n")
+            f.write(summary_str)
+        print(f"Saved model summary: {summary_path}")
+
         with open(self.log_path, 'a') as f:
-            import io
-            stream = io.StringIO()
-            model.summary(print_fn=lambda x: stream.write(x + '\n'))
-            summary_str = stream.getvalue()
             f.write("\n" + summary_str)
 
             total_params = model.count_params()
@@ -520,9 +684,9 @@ class TrainingLogger:
             f.write(f"  INT8 (1 byte/param):    {int8_size_kb:.1f} KB\n")
 
             if int8_size_kb > 512:
-                f.write(f"\n  ⚠ WARNING: Model may exceed 512 KB target for Cortex-M7\n")
+                f.write(f"\n  WARNING: Model may exceed 512 KB target for Cortex-M7\n")
             else:
-                f.write(f"\n  ✓ Model size within 512 KB target\n")
+                f.write(f"\n  Model size within 512 KB target\n")
 
     def start_stage(self, stage_name):
         """Mark the start of a training stage."""
@@ -559,7 +723,7 @@ class TrainingLogger:
             f.write(f"  Classification Report:  {report_path}\n")
 
     def log_final_results(self, fp32_acc, int8_acc, model_sizes,
-                          warmup_history, finetune_history, config):
+                          warmup_history, finetune_history, config, model=None):
         """Log final comparison results."""
         self.log_section("FINAL RESULTS SUMMARY")
 
@@ -571,8 +735,7 @@ class TrainingLogger:
             f.write("\n" + "=" * 80 + "\n")
             f.write("QUICK REFERENCE (Copy to spreadsheet)\n")
             f.write("=" * 80 + "\n")
-            f.write(f"Config: drp{int(config['dropout'] * 10)}_heads{config['num_heads']}_"
-                    f"blocks{config['num_blocks']}_ff{config['ff_dim']}_"
+            f.write(f"Config: model1a_drp{int(config['dropout'] * 10)}_"
                     f"{config['augmentation_mode']}_warmup{config['warmup_epochs']}_"
                     f"finetune{config['finetune_epochs']}_lr{config['lr_schedule']}\n")
             f.write(f"FP32: {fp32_acc:.2f}% | INT8: {int8_acc:.2f}% | "
@@ -630,14 +793,67 @@ class TrainingLogger:
             f.write("\n" + "=" * 80 + "\n")
             f.write("CSV FORMAT (for batch comparison)\n")
             f.write("=" * 80 + "\n")
-            f.write("dropout,num_heads,num_blocks,ff_dim,augmentation,warmup_epochs,finetune_epochs,warmup_lr,finetune_lr,"
+            f.write("model_type,dropout,augmentation,warmup_epochs,finetune_epochs,warmup_lr,finetune_lr,"
                     "lr_schedule,fp32_acc,int8_acc,drop,best_val_acc,train_val_gap,train_time_sec,model_size_kb\n")
-            f.write(f"{config['dropout']},{config['num_heads']},{config['num_blocks']},{config['ff_dim']},{config['augmentation_mode']},"
+            f.write(f"1o_mbv3_matchbox,{config['dropout']},{config['augmentation_mode']},"
                     f"{config['warmup_epochs']},{config['finetune_epochs']},{config['warmup_lr']},{config['finetune_lr']},"
                     f"{config['lr_schedule']},{fp32_acc:.2f},{int8_acc:.2f},{drop:.2f},"
                     f"{max(finetune_history.history['val_accuracy']) * 100:.2f},"
                     f"{overfitting_gap:.2f},{int(total_time)},"
-                    f"{os.path.getsize(os.path.join(config['output_dir'], 'transformer_int8.tflite')) / 1024:.1f}\n")
+                    f"{os.path.getsize(os.path.join(config['output_dir'], 'model_int8.tflite')) / 1024:.1f}\n")
+
+            # Cortex-M7 Deployment Assessment
+            f.write("\n" + "=" * 80 + "\n")
+            f.write("CORTEX-M7 DEPLOYMENT ASSESSMENT\n")
+            f.write("=" * 80 + "\n")
+
+            int8_size_kb = os.path.getsize(os.path.join(config['output_dir'], 'model_int8.tflite')) / 1024
+            size_ok = int8_size_kb < 512
+            accuracy_ok = int8_acc >= 90.0
+
+            f.write(f"\nDeployment Criteria:\n")
+            f.write(f"  Model Size:             {int8_size_kb:.1f} KB {'< 512 KB' if size_ok else '>= 512 KB'}\n")
+            f.write(f"  INT8 Accuracy:          {int8_acc:.2f}% {'>= 90%' if accuracy_ok else '< 90%'}\n")
+
+            if size_ok and accuracy_ok:
+                f.write(f"\n  SUITABLE FOR CORTEX-M7 DEPLOYMENT\n")
+            elif size_ok and not accuracy_ok:
+                f.write(f"\n  SIZE OK, BUT ACCURACY BELOW 90% TARGET\n")
+            elif not size_ok and accuracy_ok:
+                f.write(f"\n  ACCURACY OK, BUT MODEL TOO LARGE (>512KB)\n")
+            else:
+                f.write(f"\n  NOT SUITABLE: Size too large AND accuracy below target\n")
+
+            # Latency and Power Estimates for Cortex-M7 @ 480 MHz
+            # Based on typical CMSIS-NN benchmarks: ~10-20 MAC/cycle for INT8
+            # Assuming ~15 MAC/cycle average for mixed operations
+            if model is not None:
+                total_params = sum([np.prod(w.shape) for w in model.trainable_weights])
+            else:
+                # Estimate from INT8 model size (1 byte per param)
+                total_params = int(int8_size_kb * 1024)
+
+            estimated_macs = total_params * 2  # Rough estimate: params * 2 for forward pass
+            cycles_per_inference = estimated_macs / 15  # ~15 MAC/cycle for INT8 on M7
+            latency_ms = (cycles_per_inference / 480_000_000) * 1000  # 480 MHz clock
+
+            # Power estimate: Cortex-M7 @ 480 MHz typically draws ~100-150 mW active
+            # Per-inference energy = power * time
+            power_mw = 120  # Typical active power
+            energy_per_inference_mj = power_mw * latency_ms / 1000  # mJ = mW * s
+
+            f.write(f"\nCortex-M7 @ 480 MHz Estimates:\n")
+            f.write(f"  Estimated MACs:         {estimated_macs:,}\n")
+            f.write(f"  Estimated Latency:      {latency_ms:.2f} ms\n")
+            f.write(f"  Active Power:           ~{power_mw} mW\n")
+            f.write(f"  Energy per Inference:   ~{energy_per_inference_mj:.3f} mJ\n")
+
+            if latency_ms < 100:
+                f.write(f"  Real-time capable (< 100ms latency)\n")
+            elif latency_ms < 500:
+                f.write(f"  Near real-time (100-500ms latency)\n")
+            else:
+                f.write(f"  Batch processing recommended (>500ms latency)\n")
 
             # Analysis
             f.write("\n" + "=" * 80 + "\n")
@@ -663,11 +879,11 @@ class TrainingLogger:
             f.write(f"  INT8 vs FP32: {drop:+.2f}%\n")
 
             f.write(f"\nModel Architecture:\n")
-            f.write(f"  ✓ Pure Transformer Encoder (SOTA Sequence Model)\n")
-            f.write(f"  - Multi-head self-attention: {config['num_heads']} heads × {config['num_blocks']} blocks\n")
-            f.write(f"  - Feed-forward networks: {config['ff_dim']} dimensions\n")
-            f.write(f"  - Learnable positional encoding + Layer normalization\n")
-            f.write(f"  - ReLU6 activation (quantization-friendly)\n")
+            f.write(f"  MBV3-Matchbox, 64x184 front-end (Model 1q 64-mel fork = 1o w/ 16ms-hop mel)\n")
+            f.write(f"  - 4 InvRes-SE blocks: 16→24→48→{config['block4_filters']} filters (block 4 capped)\n")
+            f.write(f"  - MatchboxNet epilogue: DW(1×17 time-only) + Conv1×1({config['epilogue_filters']})\n")
+            f.write(f"  - Fully convolutional head: GAP → softmax (no Dense bottleneck)\n")
+            f.write(f"  - ReLU6 + BatchNorm (quantization-friendly)\n")
 
             f.write(f"\nAugmentation Strategy:\n")
             f.write(f"  Current Mode: {config['augmentation_mode']}\n")
@@ -690,24 +906,28 @@ class TrainingLogger:
 # --------------------------------------------------------------
 # GLOBAL STATS (2-98 percentile)
 # --------------------------------------------------------------
-def compute_global_stats(data_dir):
-    """Compute global normalization statistics from dataset."""
+def compute_global_stats(data_dir, n_mels, allowed_files=None):
+    """Compute global normalization statistics from flat dataset directory.
+
+    Args:
+        data_dir: Path to flat dataset directory (class_name/file.wav)
+        n_mels: Number of mel bins
+        allowed_files: Optional set of filenames to restrict to (e.g. training
+            files from the splits CSV). If None, all .wav files are used.
+    """
     all_mel = []
     total_sampled = 0
 
-    print(f"Computing global stats (sampling up to {GLOBAL_STATS_SAMPLES} files per class)...")
+    print(f"Computing global stats (sampling up to {GLOBAL_STATS_SAMPLES} files per class, n_mels={n_mels})...")
 
-    # Use train directory for computing global stats
-    train_dir = os.path.join(data_dir, 'train')
-    if not os.path.exists(train_dir):
-        train_dir = data_dir  # Fallback to flat structure
-
-    for class_name in sorted(os.listdir(train_dir)):
-        class_dir = os.path.join(train_dir, class_name)
+    for class_name in sorted(os.listdir(data_dir)):
+        class_dir = os.path.join(data_dir, class_name)
         if not os.path.isdir(class_dir) or class_name.startswith('.'):
             continue
 
         wavs = [f for f in os.listdir(class_dir) if f.endswith('.wav')]
+        if allowed_files is not None:
+            wavs = [f for f in wavs if f in allowed_files]
         sample_size = min(len(wavs), GLOBAL_STATS_SAMPLES)
 
         for f in wavs[:sample_size]:
@@ -722,8 +942,8 @@ def compute_global_stats(data_dir):
 
                 mel = librosa.feature.melspectrogram(
                     y=audio, sr=TARGET_SR, n_fft=N_FFT,
-                    win_length=400, hop_length=HOP_LENGTH,
-                    n_mels=N_MELS, fmax=FMAX, center=True,
+                    win_length=N_FFT, hop_length=HOP_LENGTH,
+                    n_mels=n_mels, fmin=FMIN, fmax=FMAX, center=False,
                     power=2.0, window='hann'
                 )
                 mel_db = librosa.power_to_db(mel, ref=np.max)
@@ -743,32 +963,91 @@ def compute_global_stats(data_dir):
 
 
 # --------------------------------------------------------------
-# SPECTROGRAM + NORMALIZE (FIXED 64x300 with WIN_LENGTH)
+# SPECTROGRAM + NORMALIZE (FIXED 64x184, same hop/frames as 1q's 16-mel
+# config, matching tailornet.py's timing arithmetic but NOT its tensor)
 # --------------------------------------------------------------
-def compute_spec(audio, sr, gmin, gmax):
+def compute_spec(audio, sr, n_mels=None):
     """
     Compute and normalize mel spectrogram with shape validation.
-    Uses WIN_LENGTH=400 (25ms at 16kHz) for better time resolution.
+
+    win_length=400 (25ms at 16kHz, 2026-08-20, RUNNING_1Q.md item 11):
+    matches the rest of the MynaNet architecture-search family (1a-1o, see
+    run_variants_1p_1j_1o.sh and friends), for genuine like-for-like
+    comparability against that whole family at this variant's 184-frame
+    timing, not a third, uncontrolled windowing convention. (The sibling
+    16-mel script, 1q_mynanet16x184.py, instead uses win_length=N_FFT
+    there -- a correctness requirement for THAT config since it zero-copy-
+    reuses DrongoNet-Micro's own tensor; no such firmware constraint
+    applies to this 64-mel fork, so it stays on the family-standard 400.)
+    See module docstring / compute_cache_hash for the front-end rationale.
+
+    center=False (fixed 2026-08-18, see RUNNING_1Q.md item 3's followup):
+    this was center=True at first write, which does NOT match TailorNet's
+    own compute_mel_spectrogram (tailornet.py, verbatim DrongoNet-Micro
+    front end) -- that function passes center=False explicitly, with
+    TIME_FRAMES=184 documented as landing exactly on 3s@16kHz/hop=256
+    *because* of center=False (no reflect-padding at the edges). With
+    center=True this script computed 188 raw frames and silently cropped
+    to 184 -- a different, edge-padded windowing, not merely a frame-count
+    coincidence fixed by cropping. Verified: FIXED_AUDIO_LENGTH=48000,
+    n_fft=1024, hop=256, center=False gives exactly
+    1 + floor((48000-1024)/256) = 184 frames, no crop/pad needed at all --
+    matching tailornet.py's own frame-COUNT arithmetic exactly (this fork
+    does not share its actual tensor values, since n_mels differs).
+
+    Per-clip min-max normalization + time-major layout (2026-08-19,
+    RUNNING_1Q.md item 8): a verbatim port of tailornet.py's
+    compute_mel_spectrogram -- per-clip [0,1] min-max over power_to_db
+    (ref=np.max), transposed to (time, freq). Kept for consistency across
+    the whole 1q family (this fork does not zero-copy-reuse DrongoNet-
+    Micro's tensor the way the 16-mel script does, but using the same
+    normalization/layout avoids a second, uncontrolled convention).
+    Fixed-global normalization is dropped entirely -- compute_global_stats()
+    /PERCENTILE_LOW/HIGH are left defined but unused, for revertibility.
     """
-    WIN_LENGTH = 400  # 25ms at 16kHz
+    if n_mels is None:
+        n_mels = DEFAULT_N_MELS
+
+    # Fixed at 400 in this fork -- see this function's own docstring.
+    win_length = 400
+
+    # fmin: RESOLVED 2026-08-25 (RUNNING_1Q.md item 12). Tested fmin=0.0 on
+    # 64-mel against the FMIN=100.0 baseline (95.07 +/- 0.77): 5-seed paired
+    # result was 1 win/1 tie/3 losses for fmin=0.0, mean -0.17pp -- small but
+    # consistently non-positive, not a wash. Decision: do NOT adopt fmin=0.0;
+    # standardize the WHOLE 1q family (including this 64-mel fork) on
+    # FMIN=100.0 instead (DrongoNet-Micro's real filterbank starts at
+    # 100Hz; the 16-mel script needs it for firmware-matching regardless,
+    # this 64-mel fork adopts it because the test showed it's better, not
+    # because it's required for zero-copy -- this fork has no zero-copy
+    # constraint at all).
+    fmin = FMIN
 
     mel = librosa.feature.melspectrogram(
         y=audio, sr=sr, n_fft=N_FFT,
-        win_length=WIN_LENGTH, hop_length=HOP_LENGTH,
-        n_mels=N_MELS, fmax=FMAX, center=True,
+        win_length=win_length, hop_length=HOP_LENGTH,
+        n_mels=n_mels, fmin=fmin, fmax=FMAX, center=False,
         power=2.0, window='hann'
     )
 
-    # Ensure exact TIME_FRAMES
-    if mel.shape[1] > TIME_FRAMES:
-        mel = mel[:, :TIME_FRAMES]
-    if mel.shape[1] < TIME_FRAMES:
-        mel = np.pad(mel, ((0, 0), (0, TIME_FRAMES - mel.shape[1])))
-
     mel_db = librosa.power_to_db(mel, ref=np.max)
-    mel_db = np.clip(mel_db, gmin, gmax)
-    mel_norm = (mel_db - gmin) / (gmax - gmin + 1e-8)
-    return mel_norm[..., np.newaxis].astype(np.float32)
+    mel_db = mel_db.T  # (freq, time) -> (time, freq)
+
+    # Ensure exact TIME_FRAMES (now axis 0)
+    if mel_db.shape[0] > TIME_FRAMES:
+        mel_db = mel_db[:TIME_FRAMES, :]
+    elif mel_db.shape[0] < TIME_FRAMES:
+        pad = ((0, TIME_FRAMES - mel_db.shape[0]), (0, 0))
+        mel_db = np.pad(mel_db, pad, mode='constant',
+                         constant_values=mel_db.min())
+
+    mel_min, mel_max = mel_db.min(), mel_db.max()
+    if mel_max - mel_min > 1e-6:
+        mel_norm = (mel_db - mel_min) / (mel_max - mel_min)
+    else:
+        mel_norm = np.zeros_like(mel_db)
+
+    return mel_norm[..., np.newaxis].astype(np.float32)  # (TIME_FRAMES, n_mels, 1)
 
 
 # --------------------------------------------------------------
@@ -788,114 +1067,216 @@ def augment_baseline(audio, sr, time_shift_ms=100, pitch_steps=2):
 
 
 def augment_specaugment(spec):
-    """SpecAugment: frequency and time masking on spectrogram"""
-    spec_aug = spec.copy()
-    freq_bins, time_bins, _ = spec_aug.shape
+    """SpecAugment: frequency and time masking on spectrogram.
 
-    # Apply frequency masks
+    Axis order (2026-08-19): spec is now time-major (TIME_FRAMES, n_mels, 1)
+    -- axis 0 is time, axis 1 is freq. SPECAUGMENT_FREQ_MASK/TIME_MASK are
+    sized for the freq (16) / time (184) axis extents respectively, so the
+    mask application must track axis 0=time / axis 1=freq, not the mel-major
+    axis 0=freq / axis 1=time this was originally written for.
+    """
+    spec_aug = spec.copy()
+    time_bins, freq_bins, _ = spec_aug.shape
+
+    # Apply frequency masks (axis 1)
     for _ in range(SPECAUGMENT_NUM_MASKS):
         f_mask = np.random.randint(0, SPECAUGMENT_FREQ_MASK)
         f0 = np.random.randint(0, freq_bins - f_mask) if f_mask < freq_bins else 0
-        spec_aug[f0:f0 + f_mask, :, 0] = 0
+        spec_aug[:, f0:f0 + f_mask, 0] = 0
 
-    # Apply time masks
+    # Apply time masks (axis 0)
     for _ in range(SPECAUGMENT_NUM_MASKS):
         t_mask = np.random.randint(0, SPECAUGMENT_TIME_MASK)
         t0 = np.random.randint(0, time_bins - t_mask) if t_mask < time_bins else 0
-        spec_aug[:, t0:t0 + t_mask, 0] = 0
+        spec_aug[t0:t0 + t_mask, :, 0] = 0
 
     return spec_aug
 
 
 # --------------------------------------------------------------
-# TRANSFORMER ENCODER MODEL
+# INVERTED RESIDUAL + SE BLOCKS (Model 1q — MBV3-Matchbox, 64x184 front-end;
+# blocks themselves are byte-identical to 1o, see module docstring)
 # --------------------------------------------------------------
-def create_transformer_encoder(num_classes, input_shape, dropout=0.1, num_heads=4, num_blocks=4, ff_dim=256):
+def se_block(x, filters, reduction=16, block_id=0):
     """
-    Create Pure Transformer Encoder for seabird classification.
+    Squeeze-and-Excitation block with MBV3 hard-sigmoid excitation.
+
+    SE = GlobalAvgPool → FC(filters/r) → ReLU → FC(filters) → HardSigmoid → Scale
+
+    Hard-sigmoid (MBV3): relu6(x+3)/6
+    - Approximates sigmoid without exponential op
+    - ReLU6-based → better INT8 quantization than full sigmoid
+    - Decomposes to: Add(3) + ReLU6 + Mul(1/6) — all TFLite Micro ops
+
+    Parameter cost: 2 * filters * (filters / reduction)
+    Example: 512 channels, r=16 → 2 * 512 * 32 = 32,768 params
+    """
+    prefix = f'block{block_id}_se_'
+
+    # Squeeze: Global average pooling
+    se = layers.GlobalAveragePooling2D(keepdims=True, name=prefix + 'squeeze')(x)
+
+    # Excitation: Two FC layers with bottleneck
+    se = layers.Conv2D(
+        filters // reduction, (1, 1), activation='relu',
+        use_bias=True, name=prefix + 'reduce'
+    )(se)
+    se = layers.Conv2D(
+        filters, (1, 1),
+        use_bias=True, name=prefix + 'expand'
+    )(se)
+    # Hard-sigmoid: relu6(x+3)/6  (MBV3 replacement for sigmoid)
+    se = layers.Lambda(
+        lambda t: tf.nn.relu6(t + 3.0) * (1.0 / 6.0),
+        name=prefix + 'hard_sigmoid'
+    )(se)
+
+    # Scale: Channel-wise multiplication
+    return layers.Multiply(name=prefix + 'scale')([x, se])
+
+
+def inverted_residual_se(x, filters, kernel_size=(3, 3), strides=(1, 1),
+                         expand_ratio=6, block_id=0, se_reduction=16):
+    """
+    MobileNetV3-style Inverted Residual block with SE + hard-sigmoid.
+
+    Structure (MBV3-SE):
+      1×1 Conv (expand: in → in*t)     → BN → ReLU6       # pointwise expand
+      k×k DepthwiseConv (3×3 or 5×5)  → BN → ReLU6       # spatial filter
+      SE block (hard-sigmoid excitation)                   # squeeze-excite
+      1×1 Conv (project: in*t → out)   → BN               # pointwise project (no activation)
+      Add shortcut if in==out and stride==1                # residual
+
+    5×5 depthwise (MBV3 feature, blocks 3-4): wider spectral/temporal receptive field.
+    Hard-sigmoid SE: better INT8 quantization than sigmoid.
+    All ops: Conv2D, DepthwiseConv2D, BatchNorm, ReLU6, Add, Mul — all H7 compatible.
+    """
+    prefix = f'block{block_id}_'
+    input_channels = x.shape[-1]
+    expanded = input_channels * expand_ratio
+
+    shortcut = x
+
+    # Expand (pointwise)
+    x = layers.Conv2D(
+        expanded, (1, 1), padding='same',
+        use_bias=False, name=prefix + 'expand'
+    )(x)
+    x = layers.BatchNormalization(name=prefix + 'expand_bn')(x)
+    x = layers.ReLU(6., name=prefix + 'expand_relu')(x)
+
+    # Depthwise (spatial)
+    x = layers.DepthwiseConv2D(
+        kernel_size, strides=strides, padding='same',
+        use_bias=False, name=prefix + 'depthwise'
+    )(x)
+    x = layers.BatchNormalization(name=prefix + 'depthwise_bn')(x)
+    x = layers.ReLU(6., name=prefix + 'depthwise_relu')(x)
+
+    # SE on expanded features
+    x = se_block(x, expanded, reduction=max(1, expand_ratio * se_reduction // 16),
+                 block_id=block_id)
+
+    # Project (pointwise, no activation — MBV2 design)
+    x = layers.Conv2D(
+        filters, (1, 1), padding='same',
+        use_bias=False, name=prefix + 'project'
+    )(x)
+    x = layers.BatchNormalization(name=prefix + 'project_bn')(x)
+
+    # Residual (only when spatial dims and channels match)
+    if input_channels == filters and strides == (1, 1):
+        x = layers.Add(name=prefix + 'residual')([x, shortcut])
+
+    return x
+
+
+def create_mbv3_matchbox(num_classes, input_shape, dropout=0.2,
+                         block4_filters=64, epilogue_filters=128):
+    """
+    MBV3-Matchbox, 64x184 front-end (Model 1q 64-mel fork) — 1o's
+    architecture verbatim, front-end resampled to 1q's 16ms-hop/184-frame
+    timing while keeping 1o's native 64 mel bins (see module docstring).
 
     Architecture:
-        Input: (64, 300, 1) mel spectrogram
-        ↓
-        Reshape to sequence: (300 time steps, 64 features)
-        ↓
-        Positional Encoding (learnable embedding)
-        ↓
-        Transformer Encoder × N blocks:
-            - Multi-head self-attention
-            - Add & LayerNorm
-            - Feed-forward network
-            - Add & LayerNorm
-        ↓
-        Global Average Pooling
-        ↓
-        Classification head → Dense(10)
+      Input: (184, 64, 1) mel-spectrogram (time-major)
+      Conv2D(32, 3×3) + BN + ReLU6                          # Stem       (= 1j)
+      InvRes-SE(t=1, 32→16,  dw=3×3) + MaxPool2D + Dropout # Block 1    (= 1j)
+      InvRes-SE(t=6, 16→24,  dw=3×3) + MaxPool2D + Dropout # Block 2    (= 1j)
+      InvRes-SE(t=6, 24→48,  dw=5×5) + MaxPool2D + Dropout # Block 3    (= 1j)
+      InvRes-SE(t=6, 48→64,  dw=5×5) + MaxPool2D + Dropout # Block 4    ← 96→64
+      DWConv(17×1, time-only) + BN + ReLU6                # Matchbox 'Conv2'
+      Conv2D(128, 1×1) + BN + ReLU6                         # Matchbox 'Conv3'
+      GlobalAveragePooling2D + Dropout
+      Dense(n_classes, softmax)                             # Matchbox 'Conv4'
 
-    Args:
-        num_classes: Number of output classes (10 for SEABird)
-        input_shape: Input shape (64, 300, 1)
-        dropout: Dropout rate (default: 0.1)
-        num_heads: Number of attention heads (default: 4)
-        num_blocks: Number of Transformer blocks (default: 4)
-        ff_dim: Feed-forward dimension (default: 256)
+    Changes from 1j (each a MatchboxNet feature, Majumdar & Ginsburg 2020):
+    - Fully convolutional epilogue: drops 1j's Conv2D(320,1×1) + Dense(128)
+      bottleneck (~74K params). GAP→Dense(n_classes) ≡ their 1×1 Conv4 + pool.
+    - Large time-only depthwise conv before the projection (their Conv2,
+      kernel 29 dilation 2): temporal receptive field for ~1K params.
+    - Narrow near-uniform channels (their C=64): block 4 stays at 64 instead
+      of doubling to 96; epilogue projects to 128 like their Conv3.
+    - block4_filters / epilogue_filters expose MatchboxNet-style C-scaling.
 
-    Returns:
-        Keras Model
+    ~120K params (1j: 193,396). Estimated ~190 KB INT8 (1j: 267 KB).
+    All ops H7-compatible: Conv2D, DepthwiseConv2D, BN, ReLU6, Add, Mul, Lambda(relu6).
     """
-    inputs = layers.Input(shape=input_shape)  # (64, 300, 1)
+    inputs = layers.Input(shape=input_shape, name='input')
 
-    # Reshape to sequence: (300 time steps, 64 features)
-    x = layers.Permute((2, 1, 3))(inputs)  # (300, 64, 1)
-    x = layers.Reshape((input_shape[1], input_shape[0]))(x)  # (300, 64)
+    # Stem
+    x = layers.Conv2D(32, (3, 3), padding='same', use_bias=False, name='stem_conv')(inputs)
+    x = layers.BatchNormalization(name='stem_bn')(x)
+    x = layers.ReLU(6., name='stem_relu')(x)
 
-    embed_dim = input_shape[0]  # 64 features
-    sequence_length = input_shape[1]  # 300 time steps
+    # Block 1: t=1, 32→16, dw=3×3
+    x = inverted_residual_se(x, 16, kernel_size=(3, 3), block_id=1, expand_ratio=1, se_reduction=4)
+    x = layers.MaxPooling2D((2, 2), name='pool1')(x)
+    x = layers.Dropout(dropout * 0.5, name='drop1')(x)
 
-    # Learnable positional encoding
-    positions = tf.range(start=0, limit=sequence_length, delta=1)
-    pos_encoding = layers.Embedding(
-        input_dim=sequence_length,
-        output_dim=embed_dim,
-        name='positional_encoding'
-    )(positions)
+    # Block 2: t=6, 16→24, dw=3×3
+    x = inverted_residual_se(x, 24, kernel_size=(3, 3), block_id=2, expand_ratio=6, se_reduction=8)
+    x = layers.MaxPooling2D((2, 2), name='pool2')(x)
+    x = layers.Dropout(dropout * 0.5, name='drop2')(x)
 
-    # Add positional encoding to input
-    x = x + pos_encoding
-    x = layers.Dropout(dropout * 0.5)(x)
+    # Block 3: t=6, 24→48, dw=5×5 (MBV3 wider receptive field)
+    x = inverted_residual_se(x, 48, kernel_size=(5, 5), block_id=3, expand_ratio=6, se_reduction=16)
+    x = layers.MaxPooling2D((2, 2), name='pool3')(x)
+    x = layers.Dropout(dropout * 0.75, name='drop3')(x)
 
-    # Transformer Encoder blocks
-    for block_idx in range(num_blocks):
-        # Multi-head self-attention
-        attn_output = layers.MultiHeadAttention(
-            num_heads=num_heads,
-            key_dim=embed_dim // num_heads,
-            dropout=dropout,
-            name=f'attention_block_{block_idx}'
-        )(x, x)
-        attn_output = layers.Dropout(dropout)(attn_output)
+    # Block 4: t=6, 48→64, dw=5×5 — capped at 64 (MatchboxNet uniform width; 1j doubles to 96)
+    x = inverted_residual_se(x, block4_filters, kernel_size=(5, 5), block_id=4,
+                             expand_ratio=6, se_reduction=16)
+    x = layers.MaxPooling2D((2, 2), name='pool4')(x)
+    x = layers.Dropout(dropout, name='drop4')(x)
 
-        # Add & Norm (residual connection)
-        x1 = layers.LayerNormalization(epsilon=1e-6, name=f'norm1_block_{block_idx}')(x + attn_output)
+    # MatchboxNet epilogue (their Conv2/Conv3/Conv4) — replaces 1j's
+    # Conv2D(320,1×1) + Dense(128) head. Spatial dims 18×4 here (time-major
+    # input, 2026-08-19); the 17×1 time-only depthwise spans ≈ 2.7 s of
+    # input — same receptive field as MatchboxNet's dilated Conv2 (k=9,
+    # d=2) but expressed without dilation: TFLite lowers dilated DW convs
+    # to SPACE_TO_BATCH_ND/BATCH_TO_SPACE_ND, which are not safe for TFLite
+    # Micro on the H7. AXIS-ORDER CORRECTION: with the input now (time,
+    # freq, 1) instead of (freq, time, 1), the kernel must be (17, 1), not
+    # (1, 17), to stay genuinely time-only -- see tailornet.py's module
+    # docstring for the same correction made there. Get this backwards and
+    # the kernel silently convolves along frequency instead of time.
+    x = layers.DepthwiseConv2D((17, 1), padding='same',
+                               use_bias=False, name='epilogue_dw')(x)
+    x = layers.BatchNormalization(name='epilogue_dw_bn')(x)
+    x = layers.ReLU(6., name='epilogue_dw_relu')(x)
 
-        # Feed-forward network
-        ffn = layers.Dense(ff_dim, activation='relu', name=f'ffn1_block_{block_idx}')(x1)
-        ffn = layers.Dropout(dropout)(ffn)
-        ffn = layers.Dense(embed_dim, name=f'ffn2_block_{block_idx}')(ffn)
-        ffn = layers.Dropout(dropout)(ffn)
+    x = layers.Conv2D(epilogue_filters, (1, 1), padding='same', use_bias=False,
+                      name='epilogue_pw')(x)
+    x = layers.BatchNormalization(name='epilogue_pw_bn')(x)
+    x = layers.ReLU(6., name='epilogue_pw_relu')(x)
 
-        # Add & Norm (residual connection)
-        x = layers.LayerNormalization(epsilon=1e-6, name=f'norm2_block_{block_idx}')(x1 + ffn)
-
-    # Global pooling and classification
-    x = layers.GlobalAveragePooling1D()(x)
-    x = layers.Dropout(dropout)(x)
-
-    # Classification head
-    x = layers.Dense(128, activation='relu6', name='dense_pre')(x)
-    x = layers.Dropout(dropout)(x)
+    # GAP straight into softmax — no Dense bottleneck (MatchboxNet Conv4 ≡ 1×1 conv)
+    x = layers.GlobalAveragePooling2D(name='global_pool')(x)
+    x = layers.Dropout(dropout, name='fc_drop')(x)
     outputs = layers.Dense(num_classes, activation='softmax', name='output')(x)
 
-    return keras.Model(inputs, outputs, name="Seabird_Transformer")
+    return keras.Model(inputs, outputs, name="MynaNet_MBV3_Matchbox")
 
 
 # --------------------------------------------------------------
@@ -1243,6 +1624,187 @@ def load_data(data_dir, gmin, gmax, augmentation_mode='none',
 
 
 # --------------------------------------------------------------
+# LOAD DATA (flat dir + splits CSV)
+# --------------------------------------------------------------
+
+def parse_splits_csv(csv_path):
+    """Read splits CSV into a {filename: split} dict.
+
+    Normalises keys to lowercase + .wav so they match os.listdir() output
+    regardless of whether the CSV uses XC1234 or xc1234.wav format.
+    """
+    splits = {}
+    with open(csv_path, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split(',', 1)
+            if len(parts) != 2:
+                continue
+            key, split = parts[0].strip(), parts[1].strip()
+            if key in ('filename', 'file_id'):
+                continue  # skip header
+            key = key.lower()
+            if not key.endswith('.wav'):
+                key += '.wav'
+            splits[key] = split
+    return splits
+
+
+def load_data_from_csv(csv_path, flat_dir, n_mels,
+                       augmentation_mode='none', time_shift_ms=100,
+                       pitch_shift_steps=2, mixup_alpha=0.2):
+    """
+    Load data using a flat directory + splits CSV.
+
+    The CSV maps filename -> split (train/val/test).
+    Files are discovered in flat_dir/{class_name}/{filename}.
+    """
+    if augmentation_mode == 'none':
+        print("\n⚠ WARNING: No augmentation enabled")
+        print("  For better results, try --augment, --mixup, or --specaugment\n")
+
+    splits = parse_splits_csv(csv_path)
+
+    X_test, y_test, test_paths = [], [], []
+    X_val, y_val, val_paths = [], [], []
+    X_train, y_train, train_paths = [], [], []
+    labels = {}
+    idx = 0
+    failed_files = []
+    csv_hits = 0
+    csv_misses = 0
+
+    # Build lookup: filename -> (class_name, full_path)
+    file_lookup = {}
+    for class_name in sorted(os.listdir(flat_dir)):
+        class_dir = os.path.join(flat_dir, class_name)
+        if not os.path.isdir(class_dir) or class_name.startswith('.'):
+            continue
+        for f in os.listdir(class_dir):
+            if f.endswith('.wav'):
+                file_lookup[f] = (class_name, os.path.join(class_dir, f))
+
+    # Count totals for progress bar
+    total_files = 0
+    train_count = 0
+    for fn in splits:
+        if fn in file_lookup:
+            total_files += 1
+            if splits[fn] == 'train':
+                train_count += 1
+
+    if augmentation_mode in ['baseline', 'specaugment']:
+        total_files += train_count
+
+    print(f"\nDataset Structure: CSV-based split from {csv_path}")
+    print(f"  Flat dir: {flat_dir}")
+    print(f"  CSV entries: {len(splits)}")
+    print(f"  Files found: {len(file_lookup)}")
+
+    print(f"\nAugmentation Strategy:")
+    if augmentation_mode == 'baseline':
+        print(f"  Train: baseline augmentation (time/pitch shift)")
+    elif augmentation_mode == 'mixup':
+        print(f"  Train: mixup (alpha={mixup_alpha})")
+    elif augmentation_mode == 'specaugment':
+        print(f"  Train: SpecAugment (freq/time masking)")
+    else:
+        print(f"  Train: no augmentation")
+    print(f"  Total samples to process: {total_files}")
+
+    with tqdm(total=total_files, desc="Loading from CSV splits", unit="file") as pbar:
+        for target_split in ['test', 'val', 'train']:
+            for fn, split in sorted(splits.items()):
+                if split != target_split:
+                    continue
+                if fn not in file_lookup:
+                    csv_misses += 1
+                    continue
+
+                csv_hits += 1
+                class_name, full_path = file_lookup[fn]
+
+                if class_name not in labels:
+                    labels[class_name] = idx
+                    idx += 1
+
+                try:
+                    audio, _ = librosa.load(full_path, sr=TARGET_SR)
+                    audio = audio[:FIXED_AUDIO_LENGTH] if len(audio) > FIXED_AUDIO_LENGTH else \
+                        np.pad(audio, (0, FIXED_AUDIO_LENGTH - len(audio)))
+
+                    spec = compute_spec(audio, TARGET_SR, n_mels)
+
+                    if split == 'test':
+                        X_test.append(spec)
+                        y_test.append(labels[class_name])
+                        test_paths.append(full_path)
+                        pbar.update(1)
+                    elif split == 'val':
+                        X_val.append(spec)
+                        y_val.append(labels[class_name])
+                        val_paths.append(full_path)
+                        pbar.update(1)
+                    elif split == 'train':
+                        X_train.append(spec)
+                        y_train.append(labels[class_name])
+                        train_paths.append(full_path)
+                        pbar.update(1)
+
+                        if augmentation_mode == 'baseline':
+                            aug_audio = augment_baseline(audio, TARGET_SR, time_shift_ms, pitch_shift_steps)
+                            aug_spec = compute_spec(aug_audio, TARGET_SR, n_mels)
+                            X_train.append(aug_spec)
+                            y_train.append(labels[class_name])
+                            train_paths.append(full_path + "_aug")
+                            pbar.update(1)
+                        elif augmentation_mode == 'specaugment':
+                            aug_spec = augment_specaugment(spec)
+                            X_train.append(aug_spec)
+                            y_train.append(labels[class_name])
+                            train_paths.append(full_path + "_specaug")
+                            pbar.update(1)
+
+                except Exception as e:
+                    failed_files.append(f"{full_path}: {str(e)}")
+                    if split == 'train' and augmentation_mode in ['baseline', 'specaugment']:
+                        pbar.update(2)
+                    else:
+                        pbar.update(1)
+                    continue
+
+    X_test = np.array(X_test, dtype=np.float32)
+    y_test = np.array(y_test, dtype=np.int32)
+    X_val = np.array(X_val, dtype=np.float32)
+    y_val = np.array(y_val, dtype=np.int32)
+    X_train = np.array(X_train, dtype=np.float32)
+    y_train = np.array(y_train, dtype=np.int32)
+
+    if csv_misses > 0:
+        print(f"\n⚠ Warning: {csv_misses} CSV entries had no matching file in {flat_dir}")
+
+    if len(failed_files) > 0:
+        print(f"\n⚠ Warning: {len(failed_files)} files failed to load")
+        with open('data_loading_errors.txt', 'w') as f:
+            for error in failed_files:
+                f.write(error + '\n')
+
+    num_classes = len(labels)
+    print(f"\n✓ CSV Split Complete:")
+    print(f"  Test (held-out):        {len(X_test):5d} samples")
+    print(f"  Val (held-out):         {len(X_val):5d} samples")
+    print(f"  Train (w/ augment):     {len(X_train):5d} samples")
+    print(f"  Total:                  {len(X_test) + len(X_val) + len(X_train):5d} samples")
+    print(f"  Classes:                {num_classes}")
+    print(f"\n  ✓ NO DATA LEAKAGE: Test and Val samples never augmented")
+    print(f"  ✓ INDEPENDENT SPLITS: True held-out evaluation (CSV-based)")
+
+    return X_train, X_val, X_test, y_train, y_val, y_test, labels, len(failed_files)
+
+
+# --------------------------------------------------------------
 # CUSTOM TRAINING LOOP FOR MIXUP
 # --------------------------------------------------------------
 class MixupDataGenerator(keras.utils.Sequence):
@@ -1300,53 +1862,30 @@ def main():
     print(f"  Warmup LR: {config['warmup_lr']}")
     print(f"  Finetune LR: {config['finetune_lr']}")
     print(f"  Dropout: {config['dropout']}")
-    print(f"  Attention Heads: {config['num_heads']}")
-    print(f"  Transformer Blocks: {config['num_blocks']}")
-    print(f"  Feed-Forward Dim: {config['ff_dim']}")
+    print(f"  Model: MBV3-Matchbox 64x184 (1q 64-mel fork) — 1o arch + 16ms-hop mel, block4={config['block4_filters']}, epilogue={config['epilogue_filters']}")
     print(f"  Augmentation: {config['augmentation_mode']}")
     if config['augmentation_mode'] == 'mixup':
         print(f"  Mixup Alpha: {config['mixup_alpha']}")
     print(f"  LR Schedule: {config['lr_schedule']}")
-    print(f"  Spectrogram: {N_MELS}x{TIME_FRAMES} (10ms/frame)")
-    print(f"  Dataset: {config['dataset_dir']}")
+    print(f"  Spectrogram: {config['n_mels']}x{TIME_FRAMES} (10ms/frame)")
+    print(f"  Splits CSV: {config['splits_csv']}")
+    print(f"  Flat dir: {config['flat_dir']}")
     print(f"  Cache: {config['spectrogram_dir']}")
 
     # Log hyperparameters
     logger.log_hyperparameters(config)
 
-    # Validate cache (smart cache management from 4d)
-    cache_valid = validate_cache(config['spectrogram_dir'])
-    if config['augmentation_mode'] != 'none':
-        print("\n⚠ Augmentation enabled: cache not used (spectrograms computed on-the-fly)")
-    else:
-        if not cache_valid:
-            print("\n⚠ Cache invalid or parameters changed - will clear cache")
-            if os.path.exists(config['spectrogram_dir']):
-                shutil.rmtree(config['spectrogram_dir'])
-            os.makedirs(config['spectrogram_dir'], exist_ok=True)
-        else:
-            print("\n✓ Cache valid - reusing cached spectrograms")
-
-    # Compute global stats
-    print("\nComputing global normalization stats...")
-    global_min, global_max = compute_global_stats(config['dataset_dir'])
-
-    # Load data with fixed 90/60/450 split
-    print("\nLoading dataset with FIXED 90/60/450 SPLIT...")
+    # Load data from CSV splits (per-clip normalization -- no global stats pass needed)
+    print(f"\nLoading dataset from CSV splits...")
     print("=" * 70)
-    X_train, X_val, X_test, y_train, y_val, y_test, class_labels, failed_count = load_data(
-        config['dataset_dir'], global_min, global_max,
+    X_train, X_val, X_test, y_train, y_val, y_test, class_labels, failed_count = load_data_from_csv(
+        config['splits_csv'], config['flat_dir'], config['n_mels'],
         augmentation_mode=config['augmentation_mode'],
         time_shift_ms=config['time_shift_ms'],
         pitch_shift_steps=config['pitch_shift_steps'],
         mixup_alpha=config['mixup_alpha']
     )
     print("=" * 70)
-
-    # Save cache version if not using augmentation
-    if config['augmentation_mode'] == 'none' and not cache_valid:
-        save_cache_version(config['spectrogram_dir'])
-        print("✓ Cache version saved")
 
     class_names = list(class_labels.keys())
     num_classes = len(class_names)
@@ -1391,11 +1930,12 @@ def main():
 
     # Create model
     print(f"\n{'=' * 70}")
-    print("CREATING TRANSFORMER ENCODER MODEL")
+    print("CREATING MBV3-MATCHBOX MODEL (Model 1q 64-mel fork) — 1o architecture, 64x184 front-end, narrow block 4")
     print(f"{'=' * 70}")
-    model = create_transformer_encoder(num_classes, config['input_shape'],
-                                       config['dropout'], config['num_heads'],
-                                       config['num_blocks'], config['ff_dim'])
+    model = create_mbv3_matchbox(num_classes, config['input_shape'],
+                                 config['dropout'],
+                                 block4_filters=config['block4_filters'],
+                                 epilogue_filters=config['epilogue_filters'])
     model.summary()
 
     # Log model info
@@ -1570,7 +2110,7 @@ def main():
     plot_training_history(warmup_history, finetune_history, config['output_dir'])
 
     # Save FP32 model (.keras only, no .h5)
-    fp32_path = os.path.join(config['output_dir'], 'transformer_fp32.keras')
+    fp32_path = os.path.join(config['output_dir'], 'model_fp32.keras')
     model.save(fp32_path)
     print(f"✓ Saved FP32 model: {fp32_path}")
 
@@ -1589,7 +2129,7 @@ def main():
     print(f"\n{'=' * 70}")
     print("CONVERTING TO INT8 TFLITE (POST-TRAINING QUANTIZATION)")
     print(f"{'=' * 70}")
-    int8_path = os.path.join(config['output_dir'], 'transformer_int8.tflite')
+    int8_path = os.path.join(config['output_dir'], 'model_int8.tflite')
     convert_to_tflite_int8(model, X_calib, int8_path)
 
     # Evaluate INT8
@@ -1610,7 +2150,7 @@ def main():
 
     # Log final results
     logger.log_final_results(fp32_acc, int8_acc, model_sizes,
-                             warmup_history, finetune_history, config)
+                             warmup_history, finetune_history, config, model)
 
     # Console summary
     drop = fp32_acc - int8_acc

@@ -6,7 +6,7 @@ Lightweight CNN for bird call classification targeting deployment on **Arduino P
 
 ![MynaNet architecture](deploy/mynanet_architecture.svg)
 
-**`1j_mbv3_se.py`** is the production MynaNet model.
+**`1j_hardsigmoid_5x5dw.py`** is the production MynaNet model.
 
 - Architecture: MobileNetV3-style inverted residual blocks with 5×5 depthwise convolutions and hard-sigmoid Squeeze-Excitation
 - **94.91% INT8** mean accuracy (3 seeds, Linux/CUDA authoritative)

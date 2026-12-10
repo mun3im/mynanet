@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Model 3a - Transformer Encoder for Mygardenbird Classification
+Model 4i - Transformer Encoder for Mygardenbird Classification
 Fixed spectrogram shape: 64x300 (10ms per frame)
 Data Split: Fixed 75:10:15 (train/val/test) from dataset directories
 
@@ -367,7 +367,7 @@ class TrainingLogger:
         # Initialize log file
         with open(self.log_path, 'w') as f:
             f.write("=" * 80 + "\n")
-            f.write("MYGARDENBIRD TRANSFORMER ENCODER TRAINING REPORT (Model 3a)\n")
+            f.write("MYGARDENBIRD TRANSFORMER ENCODER TRAINING REPORT (Model 4i)\n")
             f.write("=" * 80 + "\n")
             f.write(f"Training started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Platform: {platform.system()} {platform.machine()}\n")

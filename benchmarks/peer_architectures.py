@@ -126,7 +126,14 @@ def build_dscnn_l_helloedge(num_classes: int = 12,
     inp = layers.Input(shape=input_shape, name="input")
     x = layers.Conv2D(276, (10, 4), strides=(2, 2), padding="same")(inp)
     x = layers.BatchNormalization()(x); x = layers.ReLU()(x)
-    for i, stride in enumerate([(1, 1), (1, 1), (1, 1), (1, 1)]):
+    # 2026-11-26: fixed -- all 4 blocks were stride=(1,1), leaving a ~32x150
+    # feature map at 276 channels through every block (no further
+    # downsampling after the stem conv). ~20x more compute than the
+    # original Hello Edge design intends, which strides down early to keep
+    # the "L" variant's footprint small; a single seed took 11.5h+ on CPU
+    # with no sign of finishing. Progressive strides restore the intended
+    # cost profile.
+    for i, stride in enumerate([(2, 2), (2, 2), (1, 1), (1, 1)]):
         x = ds_block(x, 276, stride=stride)
     x = layers.GlobalAveragePooling2D()(x)
     x = layers.Dropout(dropout)(x)
