@@ -1,160 +1,54 @@
 # MynaNet Deploy
 
-End-to-end guide: download dataset → train → quantize → deploy to Arduino Portenta H7.
+Pre-trained INT8 models and conversion tools for the Arduino Portenta H7 (Cortex-M7, TFLite Micro).
+Dataset: MyGardenBird v2.0 (15 classes, 16 kHz, site-grouped 80:10:10 split).
 
-## Requirements
+## Pre-trained models (15-class, seed 42, GPU-trained)
 
-```bash
-pip install tensorflow tf_keras librosa numpy pandas scikit-learn
-```
+| File | Front end | FP32 % | INT8 % | Size | Arena | Arena location | Inference |
+|---|---|---|---|---|---|---|---|
+| `mynanet_1q_15sp_int8.tflite` | 16 mel × 184 frames | 93.53 | **93.42** | 193.8 KB | 208 KB | internal SRAM | 262 ms |
+| `mynanet_1o_15sp_int8.tflite` | 64 mel × 184 frames | 91.45 | 91.57 | 193.8 KB | 760 KB | external SDRAM | 1622 ms |
 
-`xxd` must be on your PATH (pre-installed on Linux/macOS).
+5-seed INT8 means: 1q **92.38 ± 0.73**, 1o **92.59 ± 0.67**.
 
----
+- **1q** is the deployable choice: its arena fits the 512 KB internal SRAM, so it runs about 6× faster.
+- **1o** is the paper's reference architecture.
 
-## Pre-trained model
+The arena and latency figures were measured on the board with the same architectures. They depend
+on the architecture, not on the training seed. See the paper and `../RESULTS.md`.
 
-`mynanet_int8.tflite` — canonical MynaNet, ready to flash without retraining.
-
-| File | Seed | FP32 % | INT8 % | Size |
-|------|------|--------|--------|------|
-| `mynanet_int8.tflite` | 100 | 95.14 | **95.42** | 267 KB |
-
-To skip training and go straight to firmware conversion:
+## Convert to a C array
 
 ```bash
-bash convert_xxd.sh mynanet_int8.tflite src/mynanet_model_data g_mynanet_model_data
+python convert_xxd.py mynanet_1q_15sp_int8.tflite   # writes a .h/.cc pair for the sketch
 ```
 
----
+Use `convert_xxd.py`. `convert_xxd.sh` has a known bug: it drops the model-length value.
 
-## 1. Download the dataset
+## Flash to the Portenta H7
 
-**mygardenbird16khz** — 12-class garden bird audio, 16 kHz, ~1,381 sources.  
-Hosted on Zenodo at [doi.org/10.5281/zenodo.20306877](https://doi.org/10.5281/zenodo.20306877).  
-The audio archive is approximately 0.55 GB — ensure you have at least 1.5 GB free (compressed + extracted).
+1. Copy the generated model array into the sketch.
+2. Register these ops in `MicroMutableOpResolver`: Conv2D, DepthwiseConv2D, MaxPool2D, Mul, Add,
+   Logistic, FullyConnected, Softmax, Mean, **HardSwish**, Reshape, Quantize.
+3. Allocate the tensor arena. For 1q (208 KB), use internal SRAM. For 1o (760 KB), use external
+   SDRAM (8 MB).
+4. Build and upload with `arduino-cli`, FQBN `arduino:mbed_portenta:envie_m7`.
 
-```bash
-# Option A: browser
-# Go to https://zenodo.org/records/20306877
-# Download mygardenbird16khz.zip (~0.55 GB) and mygardenbird_metadata.zip, then:
-unzip mygardenbird16khz.zip
-unzip mygardenbird_metadata.zip
+`BATCH_MATMUL`, which Keras `MultiHeadAttention` uses, is not in the H7 TFLite Micro op set. That
+rules out the attention variants 1g and 1h. MynaNet uses no attention.
 
-# Option B: wget
-wget -O mygardenbird16khz.zip \
-     https://zenodo.org/records/20306877/files/mygardenbird16khz.zip
-wget -O mygardenbird_metadata.zip \
-     https://zenodo.org/records/20306877/files/mygardenbird_metadata.zip
-unzip mygardenbird16khz.zip
-unzip mygardenbird_metadata.zip
+## Train your own
 
-# Option C: curl
-curl -L -o mygardenbird16khz.zip \
-     https://zenodo.org/records/20306877/files/mygardenbird16khz.zip
-curl -L -o mygardenbird_metadata.zip \
-     https://zenodo.org/records/20306877/files/mygardenbird_metadata.zip
-unzip mygardenbird16khz.zip
-unzip mygardenbird_metadata.zip
-```
+See `../REPRODUCE.md`. The training scripts are:
+- 1o: `../develop/1o_fcn_epilogue.py`
+- 1q: `../develop/1q_mynanet16x184.py`
 
-Expected layout after extraction:
+## Legacy
 
-```
-mygardenbird16khz/          ← flat directory of .wav files
-metadata16khz/
-  splits_mip_80_10_10.csv   ← fixed 80:10:10 train/val/test split
-```
+`legacy_12class/` holds the earlier 12-class release:
+- the 1j `train.py`;
+- `mynanet_int8.tflite` (1j) and `mynanet_v2_int8.tflite` (early 1o);
+- the 1j architecture figures.
 
-Set these paths in the commands below or edit the defaults at the top of `train.py`.
-
----
-
-## 2. Train MynaNet
-
-`train.py` trains **MynaNet (model 1j)** — 267 KB INT8, 94.91% accuracy on 12-class mygardenbird, fully MCU-deployable on Portenta H7.
-
-```bash
-python train.py \
-  --flat_dir /path/to/mygardenbird16khz \
-  --splits_csv /path/to/metadata16khz/splits_mip_80_10_10.csv \
-  --random_seed 42
-```
-
-The script trains, evaluates FP32 accuracy, converts to INT8 TFLite, and evaluates INT8 accuracy — all in one run. Results are written to `results_mygardenbird_1_{darwin|linux}/`.
-
-**Authoritative results (Linux/CUDA, 3 seeds):**
-
-| Seed | FP32 % | INT8 % |
-|------|--------|--------|
-| 42   | 94.03  | 94.31  |
-| 100  | 95.14  | **95.42** |
-| 786  | 94.58  | 95.00  |
-| **mean** | **94.58** | **94.91** |
-
-### Key options
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--random_seed` | 42 | Reproducibility seed |
-| `--n_mels` | 64 | Mel bins — 64 is optimal; 48 also tested |
-| `--warmup_epochs` | 70 | Cosine-annealed warmup phase |
-| `--finetune_epochs` | 20 | Fine-tuning phase |
-| `--mixup` | None | Mixup alpha (0.2 recommended) |
-| `--force_cpu` | off | Disable GPU |
-
----
-
-## 3. Quantize to INT8 TFLite
-
-INT8 conversion happens automatically at the end of training. The output file is:
-
-```
-results_mygardenbird_1_{platform}/.../model_int8.tflite
-```
-
----
-
-## 4. Convert to C array for firmware
-
-```bash
-bash convert_xxd.sh model_int8.tflite src/mynanet_model_data g_mynanet_model_data
-```
-
-Produces two files ready to drop into your Arduino/Mbed firmware project:
-
-```
-src/mynanet_model_data.h    ← extern declarations
-src/mynanet_model_data.cc   ← alignas(8) const uint8_t array
-```
-
----
-
-## 5. Flash to Portenta H7
-
-1. Copy `mynanet_model_data.h` and `mynanet_model_data.cc` into your firmware project.
-2. Link against TFLite Micro (`tensorflow/lite/micro`).
-3. Register ops: `AllOpsResolver` or manually register `Conv2D`, `DepthwiseConv2D`, `FullyConnected`, `AveragePool2D`, `MaxPool2D`, `Add`, `Mul`, `ReLU6`, `Softmax`, `Reshape`, `Quantize`, `Dequantize`.
-4. Build and flash via Arduino IDE or `arduino-cli`.
-
-> **Note:** `BATCH_MATMUL` (used by Keras `MultiHeadAttention`) is **not** in the TFLite Micro op set on Portenta H7. MynaNet (1j) uses none — it is fully compatible.
-
----
-
-## Model architecture
-
-![MynaNet architecture](mynanet_architecture.svg)
-
-```
-Conv2D(32, 3×3) + BN + ReLU6                         # Stem
-InvRes-SE(t=1, 32→16,  dw=3×3) + MaxPool2D           # Block 1
-InvRes-SE(t=6, 16→24,  dw=3×3) + MaxPool2D           # Block 2
-InvRes-SE(t=6, 24→48,  dw=5×5) + MaxPool2D           # Block 3
-InvRes-SE(t=6, 48→96,  dw=5×5) + MaxPool2D           # Block 4
-Conv2D(320, 1×1) + BN + ReLU6                        # Expansion
-GlobalAveragePooling2D
-Dense(128, relu6) + Dropout(0.05) + Dense(12, softmax)
-```
-
-Input: 64 × 300 log-mel spectrogram (16 kHz, 10 ms/frame).  
-INT8 size: **267 KB** — within the 512 KB Portenta H7 flash limit.
+The paper no longer uses them.
