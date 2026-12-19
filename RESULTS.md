@@ -995,3 +995,64 @@ Paper `mynanet_acm_tecs.tex` fully updated 2026-12-10 (backup: scratchpad tecs_b
 INT8 mean±sd, 5 seeds. Tier1 (non-bird): Mahalanobis AUROC 0.984±0.008, FPR95 0.072±0.046; entropy 0.943±0.017.
 Tier2 (unseen species): entropy AUROC 0.813±0.015 (FPR95 0.728), MSP 0.812, energy 0.802 (best FPR95 0.723), Mahalanobis 0.705±0.023.
 Paired INT8−FP32 AUROC per seed: −0.007 to +0.003. Folded into tab:osr, tab:s6_osr, tab:s6_quant_osr.
+
+## WrenNet benchmark (15sp, all-GPU, 5 seeds 42/100/786/7/2020) — 2026-12-10
+Authors' code (github.com/wren-framework/wrennet @ bc185664), `benchmarks/5e_wrennet.py` + `5e_wrennet_int8.py`.
+Fixes: f_min=150 Hz (model passes 0 → NaN); per-clip dB clipping (torchaudio top_db clips per batch otherwise).
+INT8: ORT static QDQ, per-tensor, GRU unrolled (exact match to PyTorch), calib 200 val clips. 53,906 params, ~52.6 KB INT8.
+
+| Recipe | FP32 | INT8 | INT8 macro-F1 |
+|---|---|---|---|
+| A: authors' config, 50 ep | 83.95 ± 1.15 | 83.86 ± 1.41 | 83.19 ± 1.85 |
+| B: 90 ep, mixup 0.2 | 86.72 ± 1.63 | 85.80 ± 0.57 | 85.44 ± 0.68 |
+
+Per-seed INT8 A: 84.41/83.26/84.41/85.45/81.76; B: 86.03/85.10/85.80/85.45/86.61 (s42/100/786/7/2020).
+Every seed below every 1o/1q seed → paired exact sign-flip p = 0.0625 (minimum for n=5). Gap: 1o −6.79 pp, 1q −6.58 pp vs B.
+
+## 1r — 1o width-scaled (WrenNet-size Pareto test), 15sp, GPU, 5 seeds — 2026-12-11
+`develop/1r_mynanet_width.py` (--width; channels ×w rounded to 8; stem fixed 32 — cuDNN deterministic DW-backprop
+fails at 16 ch). 1o recipe (warm70 ft20 mixup0.2 drop0.05, 64×184). Logs `~/mynanet_results/develop/logs_1r_width/`.
+INT8 per seed 42/100/786/7/2020:
+
+| width | params | .tflite | FP32 | INT8 | per-seed INT8 |
+|---|---|---|---|---|---|
+| 0.4 | 24,095 | 68.3 KB | 91.66 ± 0.47 | **91.66 ± 0.53** | 91.80/91.11/91.11/92.03/92.26 |
+| 0.6 | 57,511 | 113.8 KB | 92.21 ± 0.76 | **92.24 ± 0.70** | 91.34/92.73/91.80/93.07/92.26 |
+| 0.75 | 68,655 | 130.0 KB | 92.10 ± 0.71 | **92.17 ± 0.75** | 92.26/92.15/93.30/91.92/91.22 |
+
+Paired vs WrenNet recipe B (53,906 params, 85.80): +5.86 / +6.44 / +6.37 pp, all seeds, p = .0625 each.
+Paired vs 1o (92.59): −0.92 (p=.125) / −0.35 (p=.44) / −0.42 (p=.56) — not significant.
+→ 1r-w0.4 (0.45× WrenNet's params) dominates WrenNet; MynaNet holds the whole Pareto front.
+
+## 1s — 1o + WrenNet attention pooling, 15sp, GPU, 5 seeds — 2026-12-11
+`develop/1s_mynanet_attnpool.py` (1×1 conv score → softmax over all cells → weighted SUM; batch-1 conversion,
+TFLM ops CONV_2D/DW/FC/MAXPOOL/MEAN/MUL/RESHAPE/SOFTMAX/SUM). 121,016 params, 194.5 KB.
+INT8 92.61/90.99/93.30/90.88/93.53 = **92.26 ± 1.26** (FP32 92.17 ± 1.08). vs 1o −0.32 pp, p = .625 → not adopted.
+Paper updated 2026-12-12: tab:fiveseed (1r, 1s, WrenNet 5e rows), §ablation probe paragraph, Pareto fig now on
+parameter axis (front = 1r×0.4 → 1r×0.6 → 1o), contributions, related work, comparison section.
+
+## 1t / 1u — arena-reduction probes at 64 mel, 15sp, GPU, 5 seeds — 2026-12-13
+`develop/1t_mynanet_stride.py` (`--tail1d` → 1u), `run_1tu_gpu.sh`, logs `~/mynanet_results/develop/logs_1tu/`. 1o recipe.
+1o's arena peak is block 1 (2 × 64×184×32 INT8, 737 KB tensor-pair estimate vs 760 KB measured).
+1t = stride-2 stem + pool1 (120,887 params, 192.8 KB); 1u = 1t + 1-D tail (freq folded to channels after block 3;
+124,535 params, 198.7 KB, adds TRANSPOSE). Estimated peak 185 KB for both — NOT yet board-measured.
+INT8 per seed 42/100/786/7/2020:
+- 1t: 90.53/92.15/91.92/91.11/91.57 = **91.46 ± 0.65**; vs 1o −1.13 (all 5 seeds lower, p=.0625); vs 1q −0.93 (p=.0625)
+- 1u: 92.96/92.03/92.73/92.96/87.64 = **91.66 ± 2.28**; vs 1o −0.92 (p=.75); vs 1q −0.72 (p=.63).
+  s2020 early-stopped at warmup epoch 28 (best epoch 13) → 87.64; other four seeds mean 92.67. Kept (same protocol as all runs).
+
+### 1u 10-seed extension (2026-12-15, GPU, seeds 11/21/31/41/51, `run_1u_ext_gpu.sh`, log `logs_1tu/queue_1u_ext.log`)
+1u INT8 per seed 11/21/31/41/51: 93.76/91.11/91.34/91.80/91.34 (FP32 93.88/90.65/91.45/92.15/91.34) → 91.87±1.09.
+10-seed 1u: **91.77±1.69** (excl. seed 2020: 92.23±0.92, n=9). No new pathological early stop (warmup stops at epochs 47–64; seed 2020's epoch-28 stop is the only one).
+Same-seed refs (11–51): 1o 91.92/92.61/91.80/92.26/93.42; 1q 93.42/93.65/92.73/93.07/92.84.
+Exact paired sign-flip n=10: 1u−1o −0.73 p=.348 (1u higher on 4/10); **1u−1q −1.00 p=.055** (1u higher on 2/10).
+Conclusion: the 1-D tail does not recover 1o accuracy at the reduced (est. 185 KB) arena; 1q-16mel remains the better SRAM-fitting model.
+
+# 🔒 1o @ 16 mel, global normalisation — review major 6 (completed 2026-12-18)
+`develop/run_1o_mels16_gpu.sh` (`1o_fcn_epilogue.py --n_mels 16`, 1o recipe and front end, global 2/98-pct norm, GPU).
+Logs `~/mynanet_results/develop/logs_1o_mels16/`.
+INT8 per seed 42/100/786/7/2020: 93.30 / 92.26 / 92.84 / 92.61 / 93.65 → **92.93 ± 0.55** (FP32 92.79).
+Paired (exact sign-flip): vs 1q-16mel GPU (92.38) +0.55 pp, 3/5 seeds, p = .44; vs 1o@64 GPU (92.59) +0.35 pp, 3/5, p = .69.
+→ 16 mel costs nothing against 64 mel; 1q's per-clip min-max normalisation is not better than global, possibly slightly worse (n.s.).
+Board (h7_arena_sweep, SRAM arena, seed 42): arena 213,044 B (= 1q), input [1,16,184,1], 314.3 ms in that sketch (= 1q's 314.5 there).
+Not in the paper yet.
