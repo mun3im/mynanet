@@ -75,6 +75,10 @@ parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--splits_csv", type=str, required=True)
 parser.add_argument("--flat_dir", type=str, required=True)
 parser.add_argument("--results_dir", type=str, default="results_e3c_qat")
+parser.add_argument("--warmup_epochs", type=int, default=70)
+parser.add_argument("--ft_epochs", type=int, default=20)
+parser.add_argument("--tag", type=str, default="v2")
+parser.add_argument("--calib_steps", type=int, default=3000)
 args = parser.parse_args()
 
 WIDTH = args.width
@@ -257,7 +261,7 @@ X_train, X_val, y_train, y_val = train_test_split(
     X_train, y_train, test_size=0.1, stratify=y_train, random_state=SEED)
 print(f"Stratified train/val split: train={X_train.shape}, val={X_val.shape}")
 
-result_dir = RESULTS_DIR / f"e3c_mbv3qat_w{WIDTH}_lr{LR}_seed{SEED}"
+result_dir = RESULTS_DIR / f"e3c_mbv3qat_w{WIDTH}_lr{LR}_seed{SEED}_{args.tag}"
 result_dir.mkdir(exist_ok=True, parents=True)
 
 if (result_dir / "training_report.txt").exists():
@@ -282,7 +286,7 @@ print(f"Warmup (backbone frozen, LR {LR})...")
 history = model.fit(
     X_train, y_train,
     validation_data=(X_val, y_val),
-    epochs=70,
+    epochs=args.warmup_epochs,
     batch_size=32,
     verbose=0,
     callbacks=[callbacks.EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)]
@@ -290,6 +294,13 @@ history = model.fit(
 
 # Phase 2: unfreeze the backbone, fine-tune the whole network at a low LR.
 BACKBONE.trainable = True
+# Keep BatchNorm in inference mode during fine-tune. The original e3 called
+# backbone(x, training=False); in this non-nested build an unfrozen BN would
+# re-estimate its statistics on small spectrogram batches (FP32 58.78 vs 75.64
+# in the first e3c attempt). trainable=False on a BN layer = inference mode.
+for _l in BACKBONE.layers:
+    if isinstance(_l, layers.BatchNormalization):
+        _l.trainable = False
 model.compile(
     optimizer='adam',
     loss='sparse_categorical_crossentropy',
@@ -297,7 +308,7 @@ model.compile(
 )
 model.optimizer.learning_rate.assign(1e-4)
 print("Fine-tune (backbone unfrozen, LR 1e-4)...")
-model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=20, batch_size=32, verbose=0)
+model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=args.ft_epochs, batch_size=32, verbose=0)
 
 # Evaluate FP32
 fp32_acc = model.evaluate(X_test, y_test, verbose=0)[1]
@@ -311,12 +322,13 @@ def rep_dataset():
     for i in range(0, len(X_train), 32):
         yield [X_train[i:i+32].astype(np.float32)]
 
-def to_int8(m, path):
+def to_int8(m, path, int8_io=True):
     c = tf.lite.TFLiteConverter.from_keras_model(m)
     c.optimizations = [tf.lite.Optimize.DEFAULT]
     c.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
-    c.inference_input_type = tf.int8
-    c.inference_output_type = tf.int8
+    if int8_io:
+        c.inference_input_type = tf.int8
+        c.inference_output_type = tf.int8
     c.representative_dataset = rep_dataset
     b = c.convert(); open(path, 'wb').write(b); return path
 
@@ -326,7 +338,10 @@ def eval_int8(path):
     s, z = inp['quantization']
     pred = []
     for i in range(len(X_test)):
-        it.set_tensor(inp['index'], (X_test[i:i+1] / s + z).astype(np.int8))
+        x = X_test[i:i+1].astype(np.float32)
+        if inp['dtype'] == np.int8:
+            x = np.clip(np.round(x / s + z), -128, 127).astype(np.int8)
+        it.set_tensor(inp['index'], x)
         it.invoke(); pred.append(np.argmax(it.get_tensor(out['index'])))
     pred = np.array(pred); return float(np.mean(pred == y_test)), pred
 
@@ -335,29 +350,53 @@ ptq_path = to_int8(model, result_dir / "model_ptq_int8.tflite")
 ptq_acc, _ = eval_int8(ptq_path)
 print(f"PTQ INT8: {ptq_acc*100:.2f}%")
 
-# Quantisation-aware training. tfmot cannot quantise Multiply (SE gate and
-# hard-swish) or TFOpLambda layers, so Conv/DW/Dense/BN/ReLU/Add/GAP get
-# fake-quant nodes and the rest are left float during QAT and quantised by
-# the converter afterwards.
-Q = tfmot.quantization.keras
-QAT_TYPES = (layers.Conv2D, layers.DepthwiseConv2D, layers.Dense,
-             layers.BatchNormalization, layers.ReLU, layers.Add,
-             layers.GlobalAveragePooling2D)
-def _ann(l):
-    return Q.quantize_annotate_layer(l) if isinstance(l, QAT_TYPES) else l
-annotated = K.models.clone_model(model, clone_function=_ann)
-annotated.set_weights(model.get_weights())
-with Q.quantize_scope():
-    qat_model = Q.quantize_apply(annotated)
+# Quantisation-aware training, fully annotated (e3c_qatlib.py): the network is
+# rebuilt with MobileNetV3's hard-sigmoid TFOpLambda ops (+3, x1/6) replaced by
+# AddConst/MulConst layers, and every range-changing layer gets a fake-quant
+# output (Multiply/Rescaling/Concatenate/AddConst/MulConst via an output-only
+# QuantizeConfig). A partially annotated graph converts to a broken float/int8
+# mix (first attempt: 7.74%), because for a QAT model the converter takes
+# ranges from fake-quant nodes, not the representative dataset.
+from e3c_qatlib import make_qat, guard_kernel_ranges
+annotated, qat_model = make_qat(model)
+annotated.compile(loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+ann_acc = annotated.evaluate(X_test, y_test, verbose=0)[1]
+print(f"Annotated rebuild (float, should equal FP32): {ann_acc*100:.2f}%")
 qat_model.compile(optimizer=K.optimizers.Adam(1e-5),
                   loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+qat_init_acc = qat_model.evaluate(X_test, y_test, verbose=0)[1]
+print(f"QAT model, uncalibrated ranges: {qat_init_acc*100:.2f}%")
+# tfmot initialises every activation range at [-6, 6] and only moves it by an
+# EMA (decay 0.999) in training mode; MobileNetV3 has activations up to ~170
+# (an unbounded ReLU), so uncalibrated ranges clip the network to chance.
+# Calibrate with forward passes only (no weight updates; BN is frozen above)
+# until the EMA has converged (~3,000 steps -> 0.999^3000 = 5% residual).
+_fwd = tf.function(lambda xb: qat_model(xb, training=True))
+_ds = tf.data.Dataset.from_tensor_slices(X_train.astype(np.float32)).batch(32)
+_steps = 0
+while _steps < args.calib_steps:
+    for _xb in _ds:
+        _fwd(_xb); _steps += 1
+        if _steps >= args.calib_steps:
+            break
+qat_pre_acc = qat_model.evaluate(X_test, y_test, verbose=0)[1]
+print(f"QAT model after {_steps}-step range calibration (before QAT fine-tune): {qat_pre_acc*100:.2f}%")
 print(f"QAT fine-tune ({QAT_EPOCHS} epochs, LR 1e-5)...")
 qat_model.fit(X_train, y_train, validation_data=(X_val, y_val),
               epochs=QAT_EPOCHS, batch_size=32, verbose=2,
               callbacks=[K.callbacks.EarlyStopping(monitor='val_loss', patience=4, restore_best_weights=True)])
 qat_fp_acc = qat_model.evaluate(X_test, y_test, verbose=0)[1]
+n_guard = guard_kernel_ranges(qat_model)  # dead-channel bias-overflow guard, see e3c_qatlib
+qat_guard_acc = qat_model.evaluate(X_test, y_test, verbose=0)[1]
+print(f"Guarded {n_guard} layers; QAT fake-quant after guard: {qat_guard_acc*100:.2f}%")
 tflite_path = to_int8(qat_model, result_dir / "model_int8.tflite")
 int8_acc, y_pred_int8 = eval_int8(tflite_path)
+# Diagnostics for the 7.74% collapse of the first attempt: same QAT model with float I/O,
+# and agreement between the QAT Keras model and its INT8 conversion.
+fio_acc, _ = eval_int8(to_int8(qat_model, result_dir / "model_int8_floatio.tflite", int8_io=False))
+y_pred_qat = np.argmax(qat_model.predict(X_test, verbose=0), axis=1)
+agree = float(np.mean(y_pred_qat == y_pred_int8))
+print(f"QAT fake-quant {qat_fp_acc*100:.2f}%  QAT->INT8 {int8_acc*100:.2f}%  float-IO {fio_acc*100:.2f}%  agreement {agree*100:.2f}%")
 
 # Report
 report = f"""
@@ -368,8 +407,13 @@ Width: {WIDTH}, Warmup LR: {LR}, QAT epochs: {QAT_EPOCHS}
 
 FP32 Accuracy:         {fp32_acc*100:.2f}%
 PTQ INT8 Accuracy:     {ptq_acc*100:.2f}%
+Annotated clone Acc:   {ann_acc*100:.2f}%
+QAT uncalibrated Acc:  {qat_init_acc*100:.2f}%
+QAT calibrated Acc:    {qat_pre_acc*100:.2f}%   (before QAT fine-tune)
 QAT fake-quant Acc:    {qat_fp_acc*100:.2f}%
 INT8 Accuracy:         {int8_acc*100:.2f}%   (QAT -> INT8)
+INT8 float-IO Acc:     {fio_acc*100:.2f}%   (QAT -> INT8, float input/output)
+Keras-QAT vs INT8 agreement: {agree*100:.2f}%
 Size (KB):             {tflite_path.stat().st_size / 1024:.1f}
 
 {classification_report(y_test, y_pred_int8, digits=3)}
