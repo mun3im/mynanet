@@ -89,7 +89,7 @@ def guard_kernel_ranges(q, frac=1e-2, bias_frac=1e-2):
                 # < 2^31 for s_in down to ~1e-5 when r >= 1e-2*|b|. Needed for layers that are
                 # near-dead as a whole (expanded_conv_6 SE Conv_1: all weight scales ~1e-6..1e-5).
                 bvar = vs.get('bias')
-                if bvar is not None and bvar.shape[-1] == lo.shape[-1]:
+                if bvar is not None and np.ndim(lo) == 1 and bvar.shape[-1] == lo.shape[-1]:
                     tau = np.maximum(tau, bias_frac * np.abs(bvar.numpy()))
                 if np.all(tau == 0): continue
                 vs[k].assign(np.minimum(lo, -tau)); kmax.assign(np.maximum(hi, tau)); n += 1
